@@ -6,13 +6,14 @@
 
 An [Omarchy shell plugin](https://omarchy.org/manual/shell-plugins/) that puts
 [KeePassXC](https://keepassxc.org/) in the bar: vault state at a glance, login
-search, clipboard copies that expire on their own, TOTP codes, auto-type, and a
-password generator.
+search, one-key unlock, clipboard copies that expire on their own, TOTP codes,
+auto-type, and a password generator.
 
 It talks KeePassXC's browser-integration protocol — the same socket the browser
-extension uses. **The master password never passes through this plugin**, the
-database file is never opened by it, and KeePassXC decides on every single
-request. You can revoke the plugin at any time in KeePassXC under
+extension uses. **The master password never passes through this plugin, not
+even to unlock**: unlocking asks KeePassXC to raise its own dialog, the
+database file is never opened by the plugin, and KeePassXC decides on every
+single request. You can revoke the plugin at any time in KeePassXC under
 *Settings > Browser Integration*.
 
 ## What it does
@@ -26,7 +27,8 @@ request. You can revoke the plugin at any time in KeePassXC under
 
 | In the panel | |
 |---|---|
-| Search | Type a site (`github.com`) or an entry path (`Servers/NAS`) |
+| Unlock | One key. KeePassXC raises its own master-password dialog; the panel follows the moment the vault opens |
+| Search | Type a site (`github.com`), an entry path (`Servers/NAS`), or — with the Secret Service integration on — a title |
 | Per row | Copy username, copy password, copy TOTP |
 | Recent | The sites you looked up last, one click away |
 | Generate | A password from `keepassxc-cli`, straight to the clipboard |
@@ -38,9 +40,9 @@ request. You can revoke the plugin at any time in KeePassXC under
 
 | Key | Action |
 |---|---|
-| any character | types into the search field |
+| any character | types into the search field — also while the vault is still locked |
 | `↑` `↓` | move through results |
-| `Enter` | copy password |
+| `Enter` | copy password — or, while the vault is shut, ask KeePassXC to unlock (a typed search runs as soon as it opens) |
 | `Shift+Enter` | copy username |
 | `Ctrl+T` | copy TOTP |
 | `Ctrl+Enter` | auto-type into the previous window |
@@ -60,6 +62,8 @@ request. You can revoke the plugin at any time in KeePassXC under
   No browser extension is needed — only the integration itself.
 - `wl-clipboard` for clipboard copies (2.2+ for `--sensitive`, see below)
 - A Rust toolchain to build the helper once: `./scripts/build-helper`
+- Optional, for searching by title: KeePassXC's **Secret Service integration**
+  (see below)
 
 ## Install
 
@@ -68,11 +72,10 @@ omarchy plugin add https://github.com/christestet/omarchy-keepassxc.git --enable
 ~/.config/omarchy/plugins/christestet.keepassxc/scripts/build-helper
 ```
 
-The helper is a small Rust binary rather than a script, because it is the one
-part of a password-manager plugin where memory behavior matters: the watcher it
-runs is long-lived, and the opt-in title search holds a master password that
-has to be locked out of swap and wiped afterwards. It is not committed to the
-repository — build it once, and again after `omarchy plugin update`.
+The helper is a small Rust binary rather than a script, because a resident
+daemon serving a password-manager panel should cost single-digit megabytes and
+sub-millisecond answers. It is not committed to the repository — build it once,
+and again after `omarchy plugin update`.
 
 Then open the panel once and press **Connect to this database**. KeePassXC asks
 you to name the connection — that name is what it shows next to the plugin in
@@ -81,18 +84,30 @@ immediately.
 
 The connection is stored per database, so a second vault asks once as well.
 
+## Unlocking
+
+A locked or not-yet-running KeePassXC is one key away: `Enter` (or the button)
+asks KeePassXC to raise **its own** unlock dialog — the protocol's
+`triggerUnlock` flag, the same mechanism the browser extension uses — or starts
+it with the configured database when it is not running at all. The master
+password is typed into KeePassXC, never into the panel, and the panel follows
+the vault the instant it opens. A search typed while the vault was shut runs
+by itself once the unlock lands.
+
 ## Searching
 
-KeePassXC decides what a client may find, and its rule is narrow. From
-`BrowserService::shouldIncludeEntry` in 2.7.12, an entry matches only through:
+KeePassXC's browser protocol decides what a client may find, and its rule is
+narrow. From `BrowserService::shouldIncludeEntry` in 2.7.12, an entry matches
+only through:
 
 1. its **URL** or one of its **additional URLs**,
 2. `keepassxc://by-uuid/<uuid>`,
 3. `keepassxc://by-path/<Group/Title>` — the entry's full path, matched exactly.
 
-**Titles are never searched**, and there is no way to list the vault. That is a
-deliberate property of the protocol, not a gap in this plugin: a client never
-gets to enumerate what it was not asked about.
+**Titles are never matched by the protocol**, and there is no way to list the
+vault through it. That is a deliberate property of the protocol, not a gap in
+this plugin: a browser client never gets to enumerate what it was not asked
+about.
 
 So a typed term is looked up two ways at once:
 
@@ -102,61 +117,54 @@ So a typed term is looked up two ways at once:
 | `Servers/NAS` | `https://Servers/NAS` **and** `keepassxc://by-path/Servers/NAS` |
 | `ssh://box.lan` | `ssh://box.lan` — anything with a scheme is used verbatim |
 
-For entries that carry no URL you therefore have three options, in the order
-they are worth doing:
-
-- **Give the entry a URL.** `ssh://box.lan`, `https://box.lan`, anything. This
-  also makes the entry work in the browser extension and in auto-type.
-- **Type its path**, exactly as it sits in the tree: `Servers/NAS`.
-- **Use auto-type** (`Ctrl+Enter`): KeePassXC's own global auto-type does search
-  titles, and it types the credentials rather than handing them over.
-- **Turn on title search** (`cliSearch`), described below. It is the only way to
-  search titles from the panel, and the only feature here that needs the master
-  password.
-
 The first time an entry is handed over, KeePassXC asks you to allow it. Tick
 *Remember this decision* to be asked only once per entry.
 
-## Title search (opt-in, uses the master password)
+## Title search (Secret Service)
 
-Everything above holds the plugin to what KeePassXC hands out. This one feature
-does not, which is why it ships off:
+Titles come from the door KeePassXC built for exactly this: its **Secret
+Service integration** (*Settings > Secret Service Integration*), which exposes
+a group of your choosing on `org.freedesktop.secrets`. What an item publishes
+there is its title, username, URL, group path and UUID — **never the
+password** — so the helper's daemon can read that listing, keep it as a search
+index, and merge title hits into the same result list. Copying one still goes
+through the browser protocol by UUID: no secret ever crosses D-Bus, and
+KeePassXC still authorizes every hand-over.
 
-```bash
-omarchy bar set christestet.keepassxc cliSearch true --json
-```
+Setup, once:
 
-The panel then offers **Unlock title search** (`Ctrl+Shift+U`). The master
-password goes over a pipe into a helper process, never into an argument list,
-and never into the shell's own memory beyond the moment it is handed over. That
-process:
+1. In KeePassXC: *Settings > Secret Service Integration > Enable KeePassXC
+   Freedesktop.org Secret Service integration*.
+2. In the database settings, expose a group (the root group exposes
+   everything).
+3. Only one program can own `org.freedesktop.secrets`. If another keyring holds
+   it — GNOME Keyring, typically — the panel's footer says so, and KeePassXC's
+   integration stays silent until that keyring's secrets component is turned
+   off. Taking the name over also means desktop apps that use the system
+   keyring will start asking KeePassXC, which is rather the point — but decide
+   that consciously.
 
-- holds the passphrase in a fixed buffer that is `mlock`ed out of swap and
-  wiped on exit — the panel's footer says `memory locked` when that worked;
-- runs `keepassxc-cli ls` **once** to learn the entry paths, and holds only
-  those paths: no passwords, no usernames, nothing that could be read out of it;
-- fetches a value with `keepassxc-cli show` only when something is copied;
-- locks itself again after `cliIdleSec` seconds, on **Lock**, or when the shell
-  exits.
-
-It reads the database file directly, so it also works while KeePassXC itself is
-locked or not running. A wrong password is refused before the agent opens its
-socket. Entries found this way are marked `cli` internally and copied through
-the agent rather than through KeePassXC.
-
-If that trade is not one you want, leave it off: the rest of the plugin never
-sees your master password.
+Without the integration the panel says nothing about titles and searches URL
+and path exactly as above. For entries that carry no URL there are still three
+options: give the entry a URL (`ssh://box.lan` — this also helps the browser
+extension and auto-type), type its exact path (`Servers/NAS`), or use
+auto-type, whose matching is KeePassXC's own and does search titles.
 
 ## Security
 
 What the plugin can reach is what KeePassXC hands it, and no more:
 
-- **The master password is never involved.** The plugin cannot open the `.kdbx`
-  file; it asks a running, unlocked KeePassXC.
+- **The master password is never involved.** Not for search, not for copies,
+  and not for unlocking — the unlock dialog is KeePassXC's own. The plugin
+  cannot open the `.kdbx` file.
 - **Passwords never enter the shell process.** A search returns titles,
-  usernames and UUIDs. A copy re-fetches the entry inside the short-lived helper
-  process and pipes the value straight into `wl-copy`; the QML side only learns
-  that a copy happened.
+  usernames and UUIDs. A copy re-fetches the entry inside the helper and pipes
+  the value straight into `wl-copy`; the QML side only learns that a copy
+  happened.
+- **The Secret Service index holds no secrets.** It is built from the
+  attributes KeePassXC publishes on D-Bus — title, username, URL, path, UUID —
+  and the helper never calls `GetSecret`. Copies resolve through the browser
+  protocol, where KeePassXC confirms per entry.
 - **Copies are marked sensitive.** `wl-copy --sensitive` advertises the
   `x-kde-passwordManagerHint` type, which is what Omarchy's clipboard-history
   watcher checks before recording anything — so copied passwords stay out of
@@ -164,12 +172,13 @@ What the plugin can reach is what KeePassXC hands it, and no more:
   2.2 the flag does not exist; the panel says so on the copy notice.
 - **Copies expire.** After `clipboardClearSec` seconds the clipboard is cleared,
   but only if it still holds what the plugin put there.
-- **One idle process, no vault data in it.** A single `watch` helper keeps one
-  socket open so the bar icon follows the vault the moment it locks or unlocks,
-  instead of catching up on the next poll. It runs once per session — not once
-  per monitor — holds a hash, a connection name and a public key, and dies with
-  the shell (`setpriv --pdeathsig`). A short-lived poll every minute is the
-  fallback if it ever stops.
+- **One resident daemon, no vault data in it.** A single `serve` helper keeps
+  one protocol socket open — so the bar icon follows the vault the moment it
+  locks or unlocks — and answers the panel's commands on a private socket
+  (`$XDG_RUNTIME_DIR/omarchy-keepassxc/bridge.sock`, mode 0600). It holds a
+  hash, a connection name, a public key and the title index, runs once per
+  session, and dies with the shell (`setpriv --pdeathsig`). A short-lived poll
+  every minute is the fallback if it ever stops.
 - **State on disk is not secret.** `~/.local/state/omarchy/keepassxc/` holds the
   connection name and its public key (`associations.json`, mode 0600) and, if
   enabled, the last few search terms (`recent.json`). No entry data, ever.
@@ -178,7 +187,7 @@ What the plugin can reach is what KeePassXC hands it, and no more:
 
 Omarchy plugins run unsandboxed inside `omarchy-shell`, so read the code before
 installing this or any other plugin. There is not much to read: a QML panel and
-two Python files.
+a small Rust crate.
 
 ## Settings
 
@@ -192,8 +201,6 @@ Configure in *Setup > Plugins* (or `omarchy bar set christestet.keepassxc <key> 
 | `refreshIntervalSec` | `60` | How often the bar icon re-checks state |
 | `generatorLength` | `20` | Length of generated passwords |
 | `generatorSpecial` | `true` | Include special characters |
-| `cliSearch` | `false` | Title search through `keepassxc-cli`, using the master password |
-| `cliIdleSec` | `300` | How long the title search stays unlocked |
 
 An older `config` file with `database_path=` is still read when `databasePath`
 is empty.
@@ -210,10 +217,11 @@ bindd = SUPER CTRL SHIFT, K, Lock vault, exec, omarchy-shell christestet.keepass
 
 ## Limits worth knowing
 
-- **The vault must be unlocked** for everything except title search. A locked
-  database answers nothing over the protocol, by design.
-- **Titles are not searchable.** See above — the protocol matches URLs and
-  paths only.
+- **The vault must be unlocked** for everything except the unlock request
+  itself. A locked database answers nothing over the protocol, by design — but
+  the unlock is one key away.
+- **Titles need the Secret Service integration.** Without it the protocol
+  matches URLs and paths only, as described above.
 - **Auto-type depends on KeePassXC.** The plugin asks KeePassXC to auto-type
   into the focused window; whether that works on Wayland is up to KeePassXC's
   own auto-type support and your compositor.
@@ -229,9 +237,11 @@ omarchy plugin validate ~/.config/omarchy/plugins/christestet.keepassxc
 ```
 
 The suite includes a stand-in KeePassXC that speaks the real protocol —
-handshake, encryption, nonces, error codes — so a protocol change fails loudly
-without a vault in the loop. The crypto is checked against frozen NaCl vectors
-and, when libsodium is installed, against libsodium itself.
+handshake, encryption, nonces, error codes, `triggerUnlock` — so a protocol
+change fails loudly without a vault in the loop. The daemon is tested as the
+real binary against that stand-in, socket and all. The crypto is checked
+against frozen NaCl vectors and, when libsodium is installed, against libsodium
+itself.
 
 Saving any file under `~/.config/omarchy/plugins/` reloads the plugin. A QML
 error is cached per URL for the life of the shell process, so after fixing one
@@ -243,9 +253,11 @@ run `omarchy-restart-shell`.
 |---|---|
 | `Panel.qml` | Bar icon, panel, keyboard handling |
 | `src/protocol.rs` | The browser protocol: socket, handshake, sealed messages |
-| `src/session.rs` | Association, lookups, state snapshots |
-| `src/vault.rs` | The opt-in title search agent |
-| `src/secret.rs` | The locked, wiped buffer the master password lives in |
+| `src/session.rs` | Association, lookups, unlock requests, state snapshots |
+| `src/daemon.rs` | The resident `serve` process: state stream, request socket, index refresh |
+| `src/ops.rs` | Every operation once, shared by daemon and direct path |
+| `src/search.rs` | One ranked result list, wherever a row came from |
+| `src/secrets_index.rs` | The Secret Service title index: owner detection, read-only enumeration |
 | `src/clipboard.rs` | Sensitive copies and their expiry |
 
 ## License

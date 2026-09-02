@@ -23,6 +23,10 @@ pub const SOCKET_NAME: &str = "org.keepassxc.KeePassXC.BrowserServer";
 pub struct FakeKeePassXC {
     pub directory: tempfile::TempDir,
     pub requests: Arc<Mutex<Vec<Value>>>,
+    /// The unencrypted envelopes, kept apart from the decrypted requests:
+    /// `triggerUnlock` rides out here, outside the sealed box, and a test that
+    /// only saw the inner message could not tell whether it was sent.
+    pub envelopes: Arc<Mutex<Vec<Value>>>,
     replies: Arc<Mutex<serde_json::Map<String, Value>>>,
 }
 
@@ -44,24 +48,35 @@ impl FakeKeePassXC {
         let listener = UnixListener::bind(&path).expect("bind fake socket");
 
         let requests = Arc::new(Mutex::new(Vec::new()));
+        let envelopes = Arc::new(Mutex::new(Vec::new()));
         let table = Arc::new(Mutex::new(replies.as_object().cloned().unwrap_or_default()));
 
         let thread_requests = Arc::clone(&requests);
+        let thread_envelopes = Arc::clone(&envelopes);
         let thread_table = Arc::clone(&table);
         std::thread::spawn(move || {
             let secret = SecretKey::generate(&mut OsRng);
             while let Ok((stream, _)) = listener.accept() {
                 let requests = Arc::clone(&thread_requests);
+                let envelopes = Arc::clone(&thread_envelopes);
                 let table = Arc::clone(&thread_table);
                 let secret = secret.clone();
                 let notifications = notifications.clone();
                 std::thread::spawn(move || {
-                    serve(stream, secret, requests, table, notifications, require_test_associate);
+                    serve(
+                        stream,
+                        secret,
+                        requests,
+                        envelopes,
+                        table,
+                        notifications,
+                        require_test_associate,
+                    );
                 });
             }
         });
 
-        Self { directory, requests, replies: table }
+        Self { directory, requests, envelopes, replies: table }
     }
 
     pub fn socket_path(&self) -> PathBuf {
@@ -86,6 +101,13 @@ impl FakeKeePassXC {
             .collect()
     }
 
+    /// Whether any envelope for `action` asked KeePassXC to unlock itself.
+    pub fn triggered_unlock(&self, action: &str) -> bool {
+        self.envelopes.lock().unwrap().iter().any(|envelope| {
+            envelope["action"] == action && envelope["triggerUnlock"] == "true"
+        })
+    }
+
     pub fn urls(&self) -> Vec<String> {
         self.requests
             .lock()
@@ -101,6 +123,7 @@ fn serve(
     mut stream: UnixStream,
     secret: SecretKey,
     requests: Arc<Mutex<Vec<Value>>>,
+    envelopes: Arc<Mutex<Vec<Value>>>,
     replies: Arc<Mutex<serde_json::Map<String, Value>>>,
     notifications: Vec<String>,
     require_test_associate: bool,
@@ -124,6 +147,7 @@ fn serve(
             buffer.drain(..offset);
 
             let action = message["action"].as_str().unwrap_or_default().to_string();
+            envelopes.lock().unwrap().push(message.clone());
             if action == "change-public-keys" {
                 let raw = BASE64.decode(message["publicKey"].as_str().unwrap()).unwrap();
                 let bytes: [u8; 32] = raw.try_into().unwrap();
@@ -169,6 +193,12 @@ fn serve(
                 .get(&action)
                 .cloned()
                 .unwrap_or_else(|| json!({ "success": "true" }));
+
+            // A null reply is KeePassXC saying nothing at all, which is what a
+            // client gets while an unlock dialog is up.
+            if reply.is_null() {
+                continue;
+            }
 
             if reply.get("errorCode").is_some() {
                 let mut error = reply.clone();

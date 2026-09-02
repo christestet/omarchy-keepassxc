@@ -16,6 +16,10 @@ import qs.Ui
 // Passwords do not enter QML either. `search` returns titles, usernames and
 // UUIDs; `copy` re-fetches the entry inside the helper and pipes the value
 // straight into wl-copy. What reaches this file is a "copied" flag.
+//
+// Unlocking is KeePassXC's own job as well. The panel asks the helper to raise
+// the application's unlock dialog and then waits for the state push; there is
+// no password field here, and there is no longer a reason for one.
 Panel {
   id: root
   moduleName: "christestet.keepassxc"
@@ -39,10 +43,6 @@ Panel {
   readonly property int generatorLength: boundedInt(setting("generatorLength", 20), 8, 128)
   readonly property bool generatorSpecial: boolSetting("generatorSpecial", true)
   readonly property bool rememberSearches: boolSetting("rememberSearches", true)
-  // Opt-in, and off by default: title search is the one feature that needs the
-  // master password, so it stays a decision the user makes on purpose.
-  readonly property bool cliSearch: boolSetting("cliSearch", false)
-  readonly property int cliIdleSec: boundedInt(setting("cliIdleSec", 300), 60, 3600)
 
   // --- state ---------------------------------------------------------------
   // One token rather than a set of booleans that could disagree:
@@ -65,13 +65,21 @@ Panel {
   property bool cursorActive: false
   property bool caretOn: true
 
-  // The opt-in title search runs against a separate agent holding the master
-  // password: "off" | "locked" | "unlocked".
-  property string titleState: "off"
-  property int titleCount: 0
-  property bool titleMemoryLocked: false
-  property bool askingPassphrase: false
-  property var titleEntries: []
+  // What the last `unlock` reported: "" | "launched" | "requested". The dialog
+  // belongs to KeePassXC, so the panel names what it is waiting for and lets
+  // the state push say when the vault actually opened.
+  property string unlockPhase: ""
+  // A term typed while the vault was shut. `runSearch` refuses to run before
+  // KeePassXC is open, so Enter parks the term here and the unlocked push
+  // replays it — the user types it once, not twice.
+  property string pendingTerm: ""
+
+  // Where the helper says org.freedesktop.secrets lives, and how many entries
+  // it indexed there. An older helper reports neither: "" and -1 mean "not
+  // reported", and the panel then says nothing about it at all.
+  property string secretServiceOwner: ""
+  property int secretServiceIndexed: -1
+
   property bool helperMissing: false
 
   property string notice: ""
@@ -82,23 +90,26 @@ Panel {
   readonly property bool ready: vaultState === "unlocked" && associated
   readonly property bool busy: actionProc.running
   readonly property bool searching: searchProc.running
-  readonly property bool showRecent: searchable && rememberSearches && filterText === "" && recent.length > 0
-  // Both lookups feed one list. A row remembers where it came from, because
-  // copying from the browser protocol and from the agent are different calls.
-  readonly property var rows: showRecent ? recent : entries.concat(titleEntries)
-  readonly property bool titleReady: cliSearch && titleState === "unlocked"
-  // Either source can carry the search. The title agent reads the database
-  // file directly, so it keeps working while KeePassXC itself is locked.
-  readonly property bool searchable: ready || titleReady
+  readonly property bool showRecent: ready && rememberSearches && filterText === "" && recent.length > 0
+  // One list. The helper merges its Secret Service hits into the same ranked
+  // `search` reply, so where a row came from is a label on it, not a second
+  // model with its own lifetime.
+  readonly property var rows: showRecent ? recent : entries
+  // The one bad state the panel can act on by itself: KeePassXC is shut, and a
+  // key press can ask it to open. Everything else is either usable or broken.
+  readonly property bool needsUnlock: vaultState === "locked" || vaultState === "stopped"
+  // Titles reach the search only while KeePassXC owns org.freedesktop.secrets
+  // itself; any other owner on that bus name is somebody else's store.
+  readonly property bool titlesIndexed: secretServiceOwner === "keepassxc"
   readonly property string helperPath: decodeURIComponent(String(Qt.resolvedUrl("bin/keepassxc-bridge")).replace(/^file:\/\//, ""))
 
   // A bar surface exists per monitor, so this widget is live once per screen —
-  // and a watcher per screen would be one idle process per screen watching the
-  // same vault. The instance on the first screen owns it; the others read the
-  // state their own fallback poll brings in. Unknown screen means no watcher
+  // and a daemon per screen would be one resident helper per screen holding the
+  // same connection. The instance on the first screen owns it; the others read
+  // the state their own fallback poll brings in. Unknown screen means no daemon
   // rather than a duplicate: the poll still keeps the icon right.
   readonly property var ownScreen: button.QsWindow.window ? button.QsWindow.window.screen : null
-  readonly property bool watchOwner: {
+  readonly property bool serveOwner: {
     var screens = Quickshell.screens
     if (!ownScreen || !screens || screens.length === 0) return false
     return String(ownScreen.name || "") === String(screens[0].name || "")
@@ -162,9 +173,23 @@ Panel {
     associated = payload.associated === true
     associationName = String(payload.associationName || "")
     recent = Array.isArray(payload.recent) ? payload.recent : []
+    applySecretService(payload.secretService)
     // Rows built from a stale unlock are meaningless once the vault closes.
     if (!ready) clearResults()
     if (showRecent) selectedIndex = Math.min(selectedIndex, Math.max(0, recent.length - 1))
+    // The dialog was answered, or it is gone: nothing left to wait for.
+    if (!needsUnlock) unlockPhase = ""
+    // The vault opened — replay whatever was typed while it was shut.
+    if (ready && pendingTerm !== "") runPendingSearch()
+  }
+
+  // New in the v4 helper, and optional. A missing field is not an error and not
+  // a "no": it is a helper that cannot answer yet, so the panel stays quiet
+  // about the Secret Service rather than guessing on the user's behalf.
+  function applySecretService(value) {
+    if (!value || typeof value !== "object") return
+    secretServiceOwner = String(value.owner || "")
+    secretServiceIndexed = typeof value.indexed === "number" ? value.indexed : -1
   }
 
   function applyStatusPayload(payload, fallbackError) {
@@ -181,40 +206,53 @@ Panel {
 
   function clearResults() {
     entries = []
-    titleEntries = []
     queriedTerm = ""
     searchedTerm = ""
     selectedIndex = 0
   }
 
-  // --- title search (opt-in, master password) ------------------------------
+  // --- unlock --------------------------------------------------------------
+  // The panel has no password field. `unlock` asks KeePassXC to raise its own
+  // dialog — for a stopped vault that means launching it — and what comes back
+  // is a state, never a secret. The vault opening is announced on the state
+  // stream like any other change, so nothing here polls for it.
 
-  function refreshTitleSearch() {
-    if (!cliSearch) { titleState = "off"; return }
-    if (titleStatusProc.running) return
-    titleStatusProc.command = [helperPath, "vault", "status"]
-    titleStatusProc.running = true
+  function requestUnlock() {
+    if (!needsUnlock || busy) return
+    // What is in the field belongs to the search this unlock makes possible.
+    pendingTerm = filterText.trim()
+    runAction("unlock", ["unlock"])
   }
 
-  function unlockTitleSearch(passphrase) {
-    if (!cliSearch || titleUnlockProc.running) return
-    titleUnlockProc.passphrase = passphrase
-    // An empty path is not an error here: the helper falls back to the legacy
-    // config file before it gives up.
-    titleUnlockProc.command = [helperPath, "vault", "unlock",
-      "--database", databasePath, "--idle", String(cliIdleSec)]
-    titleUnlockProc.running = true
+  function unlockLabel() {
+    if (busy && pendingAction === "unlock") return "Asking KeePassXC…"
+    return vaultState === "stopped" ? "Start KeePassXC" : "Unlock KeePassXC"
   }
 
-  function lockTitleSearch() {
-    if (!cliSearch) return
-    runAction("vault-lock", ["vault", "lock"])
+  function unlockHint() {
+    if (unlockPhase !== "") {
+      var waiting = unlockPhase === "launched"
+        ? "KeePassXC is starting and will ask for the master password."
+        : "KeePassXC is asking for the master password."
+      return pendingTerm === "" ? waiting : waiting + " The search runs as soon as it opens."
+    }
+    if (vaultState === "stopped") return "KeePassXC is not running. Starting it brings up its own unlock dialog."
+    return "KeePassXC asks for the master password in its own window — the panel never sees it."
   }
 
-  function runTitleSearch(term) {
-    if (!titleReady || titleSearchProc.running) return
-    titleSearchProc.command = [helperPath, "vault", "search", term]
-    titleSearchProc.running = true
+  // --- secret service ------------------------------------------------------
+  // Entries without a URL are found through KeePassXC's own Secret Service
+  // collection, which only exists while KeePassXC owns that bus name. When
+  // something else owns it, saying so beats a search that quietly finds less
+  // than the user expects.
+
+  function secretServiceHint() {
+    if (secretServiceOwner === "" || titlesIndexed) return ""
+    var owner = secretServiceOwner === "none" ? "nothing"
+      : secretServiceOwner === "other" ? "another application"
+      : secretServiceOwner
+    return "Searching by title needs KeePassXC's Secret Service integration; right now "
+      + owner + " owns org.freedesktop.secrets."
   }
 
   // --- search --------------------------------------------------------------
@@ -243,6 +281,17 @@ Panel {
     searchProc.running = true
   }
 
+  // The term Enter parked before asking for the unlock. The user may have kept
+  // typing in the meantime, and the newer term is the one they want.
+  function runPendingSearch() {
+    var term = pendingTerm
+    pendingTerm = ""
+    if (!ready || term.length < 2) return
+    if (filterText.trim() === "") filterText = term
+    searchDebounce.stop()
+    runSearch()
+  }
+
   // --- actions -------------------------------------------------------------
 
   function runAction(name, args) {
@@ -253,17 +302,11 @@ Panel {
     actionProc.running = true
   }
 
+  // An index hit copies exactly like a protocol hit: the helper resolves the
+  // uuid back through KeePassXC, so the secret still comes from the vault and
+  // still needs the term the row was found under.
   function copyField(entry, field) {
     if (!entry || !entry.uuid) return
-    if (entry.source === "cli") {
-      runAction("copy:" + field, [
-        "vault", "copy",
-        "--path", String(entry.path),
-        "--field", field,
-        "--clear-after", String(clipboardClearSec)
-      ])
-      return
-    }
     if (queriedTerm === "") return
     if (field === "totp" && !entry.hasTotp) {
       showNotice("This entry has no TOTP", true)
@@ -293,7 +336,6 @@ Panel {
   }
 
   function lockVault() {
-    if (titleReady) lockTitleSearch()
     if (vaultState === "unlocked") runAction("lock", ["lock"])
   }
   function connectVault() { runAction("associate", ["associate"]) }
@@ -356,6 +398,9 @@ Panel {
   }
 
   function activate() {
+    // A shut vault has nothing to activate, so Enter spends itself on the one
+    // thing that helps: asking KeePassXC to open.
+    if (needsUnlock) { requestUnlock(); return }
     if (showRecent) {
       if (selectedIndex < recent.length) setFilter(recent[selectedIndex])
       return
@@ -368,25 +413,6 @@ Panel {
   function handleKey(event) {
     var ctrl = (event.modifiers & Qt.ControlModifier) !== 0
     var shift = (event.modifiers & Qt.ShiftModifier) !== 0
-
-    // While the passphrase field owns the keyboard, only Escape belongs to the
-    // panel; everything else is the password being typed.
-    if (askingPassphrase && passphraseField.activeFocus) {
-      if (event.key === Qt.Key_Escape) {
-        askingPassphrase = false
-        passphraseField.text = ""
-        Qt.callLater(function() { keys.forceActiveFocus() })
-        event.accepted = true
-      }
-      return
-    }
-
-    if (ctrl && shift && event.key === Qt.Key_U) {
-      if (cliSearch && titleState === "locked") askingPassphrase = true
-      else if (titleReady) lockTitleSearch()
-      event.accepted = true
-      return
-    }
 
     if (ctrl && event.key === Qt.Key_R) { refresh(); event.accepted = true; return }
     if (ctrl && event.key === Qt.Key_G) { generatePassword(); event.accepted = true; return }
@@ -519,18 +545,15 @@ Panel {
 
   // --- lifecycle -----------------------------------------------------------
 
-  Component.onCompleted: {
-    refresh()
-    refreshTitleSearch()
-  }
+  Component.onCompleted: refresh()
 
   // Ownership is only known once the widget has a window, and it changes when
   // monitors come and go.
-  onWatchOwnerChanged: watchProc.running = watchOwner
+  onServeOwnerChanged: serveProc.running = serveOwner
 
   onOpenedChanged: if (opened) {
-    refreshTitleSearch()
-    askingPassphrase = false
+    unlockPhase = ""
+    pendingTerm = ""
     filterText = ""
     clearResults()
     cursorActive = false
@@ -540,7 +563,7 @@ Panel {
     Qt.callLater(function() { keys.forceActiveFocus() })
   }
 
-  // Fallback only: the watcher carries state changes. This catches the case
+  // Fallback only: the daemon carries state changes. This catches the case
   // where it died between restarts, and costs one short-lived process a minute.
   Timer {
     interval: (root.opened ? 5 : root.refreshIntervalSec) * 1000
@@ -592,26 +615,27 @@ Panel {
   }
 
   // KeePassXC announces lock and unlock on its socket, so the bar icon can
-  // follow the vault instead of catching up on the next poll. One parked
-  // socket costs less than waking a fresh interpreter every few seconds, and
-  // it is the only long-lived piece of this plugin.
+  // follow the vault instead of catching up on the next poll. `serve` keeps
+  // that one connection parked and answers the panel's other commands over a
+  // socket of its own; it is the only long-lived piece of this plugin. Its
+  // stdout is what `watch` printed before: one JSON state line per change.
   Process {
-    id: watchProc
-    // setpriv ties the watcher's life to the shell's, the way the shell's own
+    id: serveProc
+    // setpriv ties the daemon's life to the shell's, the way the shell's own
     // clipboard watchers are wired; a shell that dies cannot leave one behind.
-    command: ["setpriv", "--pdeathsig", "TERM", root.helperPath, "watch"]
+    command: ["setpriv", "--pdeathsig", "TERM", root.helperPath, "serve"]
     stdout: SplitParser {
       onRead: function(line) { root.applyStatusPayload(root.parsePayload(line), "") }
     }
-    onExited: if (root.watchOwner) watchRestart.restart()
+    onExited: if (root.serveOwner) serveRestart.restart()
   }
 
-  // A watcher can end for good reasons (KeePassXC quit, a plugin reload) and
+  // The daemon can end for good reasons (KeePassXC quit, a plugin reload) and
   // bad ones. Either way the panel wants it back, without a tight respawn loop.
   Timer {
-    id: watchRestart
+    id: serveRestart
     interval: 4000
-    onTriggered: if (root.watchOwner && !watchProc.running) watchProc.running = true
+    onTriggered: if (root.serveOwner && !serveProc.running) serveProc.running = true
   }
 
   Process {
@@ -661,9 +685,18 @@ Panel {
       } else if (action === "associate") {
         root.showNotice("Connected as " + String(payload.associationName || "Omarchy"), false)
         root.refresh()
-      } else if (action === "lock" || action === "vault-lock") {
-        root.titleState = root.cliSearch ? "locked" : "off"
-        root.titleEntries = []
+      } else if (action === "unlock") {
+        // "launched" and "unlock-requested" both mean the dialog is now the
+        // user's problem, not the panel's: it says so and waits for the push.
+        var unlockState = String(payload.state || "")
+        if (unlockState === "launched" || unlockState === "unlock-requested") {
+          root.unlockPhase = unlockState === "launched" ? "launched" : "requested"
+        } else {
+          // Already open — the panel simply had a stale idea of the state.
+          root.unlockPhase = ""
+          root.refresh()
+        }
+      } else if (action === "lock") {
         root.refresh()
       } else if (action === "autotype") {
         root.refresh()
@@ -671,70 +704,6 @@ Panel {
         root.close()
       } else if (action === "forget") {
         root.refresh()
-      }
-    }
-  }
-
-  Process {
-    id: titleStatusProc
-    stdout: StdioCollector { id: titleStatusOut; waitForEnd: true }
-    onExited: function(code) {
-      var payload = root.parsePayload(titleStatusOut.text)
-      root.titleState = payload.ok === true && payload.state === "unlocked" ? "unlocked" : "locked"
-      root.titleCount = parseInt(String(payload.entryCount || 0), 10) || 0
-      root.titleMemoryLocked = payload.lockedMemory === true
-      if (root.titleState !== "unlocked") root.titleEntries = []
-    }
-  }
-
-  // The agent stays resident while it holds the passphrase, so this Process
-  // outlives the call that started it. Its first line says the vault opened;
-  // its exit means the agent locked itself again.
-  Process {
-    id: titleUnlockProc
-    property string passphrase: ""
-    stdinEnabled: true
-    // Written once and dropped immediately: QML strings are not something we
-    // can wipe, so the value lives here for as short a time as possible.
-    onStarted: {
-      write(passphrase + "\n")
-      passphrase = ""
-    }
-    stdout: SplitParser {
-      onRead: function(line) {
-        var payload = root.parsePayload(line)
-        if (payload.ok === true) {
-          root.titleState = "unlocked"
-          root.titleCount = parseInt(String(payload.entryCount || 0), 10) || 0
-          root.titleMemoryLocked = payload.lockedMemory === true
-          root.askingPassphrase = false
-          root.showNotice("Title search open · " + root.titleCount + " entries", false)
-          if (root.filterText.trim().length >= 2) root.runTitleSearch(root.filterText.trim())
-        } else {
-          root.showNotice(String(payload.error || "Could not open the database"), true)
-        }
-      }
-    }
-    stderr: StdioCollector { id: titleUnlockErr; waitForEnd: true }
-    onExited: function(code) {
-      if (root.titleState === "unlocked") root.showNotice("Title search locked", false)
-      root.titleState = "locked"
-      root.titleEntries = []
-      var text = String(titleUnlockErr.text || "").trim()
-      if (code !== 0 && text !== "") root.showNotice(text, true)
-    }
-  }
-
-  Process {
-    id: titleSearchProc
-    stdout: StdioCollector { id: titleSearchOut; waitForEnd: true }
-    onExited: function(code) {
-      var payload = root.parsePayload(titleSearchOut.text)
-      if (payload.ok === true && Array.isArray(payload.entries)) {
-        root.titleEntries = payload.entries
-      } else {
-        root.titleEntries = []
-        if (payload.state === "locked") root.titleState = "locked"
       }
     }
   }
@@ -835,60 +804,51 @@ Panel {
             wrapMode: Text.WordWrap
           }
 
-          // --- title search (opt-in) ------------------------------------------
-          // The one place the plugin asks for the master password. It is worth
-          // the extra row on screen that this is visibly a separate thing from
-          // the search below it, with its own lock state.
-          Button {
-            visible: root.cliSearch && root.titleState === "locked" && !root.askingPassphrase
-            width: parent.width
-            text: "Unlock title search"
-            iconText: "󰌾"
-            tooltipText: "Search entries by title, using the master password  (Ctrl+Shift+U)"
-            bordered: true
-            foreground: root.foreground
-            enabled: !titleUnlockProc.running
-            onClicked: root.askingPassphrase = true
-          }
-
+          // --- unlock ---------------------------------------------------------
+          // A shut vault is something the user can fix from here, so it gets a
+          // control rather than a sentence. It carries the keyboard cursor
+          // because Enter is what runs it — but not the focus: the key catcher
+          // has to keep that, or typing would stop reaching the search field.
           Column {
-            visible: root.askingPassphrase
+            visible: root.needsUnlock
             width: parent.width
             spacing: Style.space(4)
+
+            Button {
+              width: parent.width
+              text: root.unlockLabel()
+              iconText: root.vaultState === "stopped" ? "󰏌" : "󰌾"
+              tooltipText: root.vaultState === "stopped"
+                ? "Start KeePassXC and let it ask for the master password  (Enter)"
+                : "Ask KeePassXC to raise its own unlock dialog  (Enter)"
+              bordered: true
+              hasCursor: !root.busy
+              foreground: root.foreground
+              enabled: !root.busy
+              onClicked: root.requestUnlock()
+            }
 
             Text {
               width: parent.width
               textFormat: Text.PlainText
-              text: root.databasePath !== "" ? "Master password for " + root.databasePath : "Master password"
+              text: root.unlockHint()
               color: root.dim
               font.family: root.fontFamily
               font.pixelSize: Style.font.caption
-              elide: Text.ElideMiddle
-            }
-
-            TextField {
-              id: passphraseField
-              width: parent.width
-              password: true
-              placeholderText: "Master password"
-              foreground: root.foreground
-              onAccepted: {
-                root.unlockTitleSearch(text)
-                // Cleared the moment it is handed over; the field must not keep
-                // a copy for the rest of the session.
-                text = ""
-              }
-              onVisibleChanged: if (visible) Qt.callLater(function() { passphraseField.forceActiveFocus() })
+              horizontalAlignment: Text.AlignHCenter
+              wrapMode: Text.WordWrap
             }
           }
 
           // --- search ---------------------------------------------------------
           // Painted like a focused text field rather than a hint strip: typing
           // anywhere in the panel lands here, and there is no real editor to
-          // focus without stealing the arrow keys the list needs.
+          // focus without stealing the arrow keys the list needs. It stays on
+          // screen while the vault is shut: a term typed there is what Enter
+          // hands to the search once the unlock lands.
           BorderSurface {
             id: search
-            visible: root.searchable
+            visible: root.ready || root.needsUnlock
             width: parent.width
             height: Math.max(Style.spacing.controlHeight, searchLabel.implicitHeight + Style.spacing.inputPaddingY * 2)
             radius: Style.cornerRadius
@@ -958,7 +918,7 @@ Panel {
                 id: searchText
                 textFormat: Text.PlainText
                 width: Math.min(implicitWidth, parent.width - caret.width - parent.spacing)
-                text: root.filterText || "Site or path, e.g. github.com"
+                text: root.filterText || (root.titlesIndexed ? "Site, path or title, e.g. github.com" : "Site or path, e.g. github.com")
                 color: root.filterText ? root.foreground : root.dim
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.body
@@ -989,7 +949,7 @@ Panel {
 
           ListView {
             id: resultList
-            visible: root.searchable && root.rows.length > 0
+            visible: root.ready && root.rows.length > 0
             width: parent.width
             height: contentHeight
             interactive: false
@@ -1035,8 +995,15 @@ Panel {
                     visible: !row.isRecent && text !== ""
                     width: parent.width
                     textFormat: Text.PlainText
-                    text: row.isRecent ? "" : [String(row.modelData.login || ""), String(row.modelData.group || "")]
-                      .filter(function(part) { return part !== "" }).join(" · ")
+                    // "indexed" marks a row the Secret Service index found by
+                    // title. It behaves like every other row — the badge is a
+                    // note about where it came from, not a warning.
+                    text: {
+                      if (row.isRecent) return ""
+                      var parts = [String(row.modelData.login || ""), String(row.modelData.group || "")]
+                      if (String(row.modelData.source || "") === "index") parts.push("indexed")
+                      return parts.filter(function(part) { return part !== "" }).join(" · ")
+                    }
                     color: root.dim
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.caption
@@ -1111,15 +1078,19 @@ Panel {
           // --- empty states ---------------------------------------------------
 
           Text {
-            visible: root.searchable && root.rows.length === 0
+            visible: root.ready && root.rows.length === 0
             width: parent.width
             textFormat: Text.PlainText
             text: {
               if (root.searching) return "Searching…"
               if (root.filterText.trim().length < 2)
-                return "Type a site — github.com — or an entry path — Servers/NAS.\nKeePassXC matches on URL and path, never on title alone."
+                return root.titlesIndexed
+                  ? "Type a site — github.com — an entry path — Servers/NAS — or a title."
+                  : "Type a site — github.com — or an entry path — Servers/NAS.\nThe browser protocol matches on URL and path, never on title alone."
               if (root.queriedTerm !== "")
-                return "Nothing for “" + root.queriedTerm + "”.\nKeePassXC only finds an entry by its URL or its full Group/Title path. For an entry without a URL, try the path — or use Auto-type, which searches titles."
+                return root.titlesIndexed
+                  ? "Nothing for “" + root.queriedTerm + "”.\nTitles, URLs and paths were all searched."
+                  : "Nothing for “" + root.queriedTerm + "”.\nKeePassXC only finds an entry by its URL or its full Group/Title path. For an entry without a URL, try the path — or use Auto-type, which searches titles."
               return "Keep typing…"
             }
             color: root.dim
@@ -1129,16 +1100,15 @@ Panel {
             wrapMode: Text.WordWrap
           }
 
+          // Locked and stopped have their own control above; what is left here
+          // is the state nothing on screen can act on.
           Text {
-            visible: !root.searchable && root.vaultState !== "unknown"
+            visible: !root.ready && !root.needsUnlock && root.vaultState !== "unknown"
             width: parent.width
             textFormat: Text.PlainText
-            text: {
-              if (root.vaultState === "stopped") return "KeePassXC is not running, or browser integration is off. Enable it in Settings > Browser Integration."
-              if (root.vaultState === "locked") return "The vault is locked. Unlock it in KeePassXC to search entries."
-              if (root.vaultState === "unlocked") return "KeePassXC does not know this widget yet. Connect once; KeePassXC will ask you to name it and can revoke it later."
-              return "KeePassXC could not be reached."
-            }
+            text: root.vaultState === "unlocked"
+              ? "KeePassXC does not know this widget yet. Connect once; KeePassXC will ask you to name it and can revoke it later."
+              : "KeePassXC could not be reached. Check that browser integration is on in Settings > Browser Integration."
             color: root.dim
             font.family: root.fontFamily
             font.pixelSize: Style.font.body
@@ -1155,17 +1125,6 @@ Panel {
             foreground: root.foreground
             enabled: !root.busy
             onClicked: root.connectVault()
-          }
-
-          Button {
-            visible: root.vaultState === "stopped" || root.vaultState === "locked"
-            width: parent.width
-            text: root.vaultState === "locked" ? "Unlock in KeePassXC" : "Open KeePassXC"
-            iconText: "󰏌"
-            bordered: true
-            foreground: root.foreground
-            enabled: !root.busy
-            onClicked: root.openApp()
           }
 
           // --- action bar -----------------------------------------------------
@@ -1224,6 +1183,20 @@ Panel {
             }
           }
 
+          // Not a warning, and not always there: one line, only while the
+          // search is quietly narrower than the user would expect.
+          Text {
+            visible: root.secretServiceHint() !== ""
+            width: parent.width
+            textFormat: Text.PlainText
+            text: root.secretServiceHint()
+            color: root.faint
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+            horizontalAlignment: Text.AlignHCenter
+            wrapMode: Text.WordWrap
+          }
+
           Text {
             visible: root.appVersion !== ""
             width: parent.width
@@ -1231,8 +1204,8 @@ Panel {
             text: {
               var parts = ["KeePassXC " + root.appVersion]
               if (root.associationName !== "") parts.push("connected as " + root.associationName)
-              if (root.titleReady)
-                parts.push("title search: " + root.titleCount + (root.titleMemoryLocked ? " entries, memory locked" : " entries"))
+              if (root.titlesIndexed && root.secretServiceIndexed >= 0)
+                parts.push(root.secretServiceIndexed + " indexed")
               return parts.join(" · ")
             }
             color: root.faint

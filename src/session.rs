@@ -15,6 +15,14 @@ use crate::protocol::{
 };
 use crate::state::{self, Association};
 
+/// How long an unlock request waits for an answer. Silence is the success
+/// case, so this only has to be long enough for a *refusal* to come back.
+pub const UNLOCK_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// The URL form that names an entry by UUID — how a hit that came from
+/// somewhere other than `get-logins` is resolved back through the protocol.
+pub const ENTRY_UUID_SCHEME: &str = "keepassxc://by-uuid/";
+
 pub struct Session {
     pub connection: Connection,
     associations: BTreeMap<String, Association>,
@@ -111,6 +119,29 @@ impl Session {
         state::save_associations(&state::associations_path(), &self.associations)?;
         self.verified = true;
         Ok(association)
+    }
+
+    /// Ask KeePassXC to raise its own unlock dialog.
+    ///
+    /// No password is handled here and none ever will be: the request is an
+    /// ordinary `get-databasehash` carrying `triggerUnlock`, and KeePassXC
+    /// prompts in its own window. Three outcomes are all successes — a hash
+    /// (the database was open already), error 1 (locked, and the dialog is now
+    /// up), or silence (the dialog is up and KeePassXC is waiting on the user,
+    /// which is why the timeout here is a second rather than the usual four).
+    pub fn request_unlock(&mut self) -> Result<Value> {
+        self.connection.set_timeout(UNLOCK_TIMEOUT)?;
+        self.database_hash = None;
+        match self.connection.request_triggering_unlock("get-databasehash", json!({})) {
+            Ok(_) => Ok(json!({ "ok": true, "state": "unlocked" })),
+            Err(error) if matches!(error.state, "locked" | "timeout") => {
+                // Whatever opens next is a different database as far as the
+                // association goes, so nothing verified survives the prompt.
+                self.verified = false;
+                Ok(json!({ "ok": true, "state": "unlock-requested" }))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Current vault state, re-read rather than remembered.

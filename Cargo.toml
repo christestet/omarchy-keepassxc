@@ -1,6 +1,6 @@
 [package]
 name = "omarchy-keepassxc"
-version = "3.0.0"
+version = "4.0.0"
 edition = "2024"
 license = "MIT"
 description = "KeePassXC browser-protocol bridge for the Omarchy shell plugin"
@@ -20,6 +20,11 @@ libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 zeroize = { version = "1", features = ["derive"] }
+# Secret Service enumeration over D-Bus, replacing a busctl shell-out that could
+# not be bounded or told a name-owner change from a restart. Blocking API only —
+# the daemon is threads and a channel, and `async-io` is what zbus's blocking
+# calls park on; `tokio` would trade ten crates for a whole async runtime.
+zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }
 
 [dev-dependencies]
 tempfile = "3"

@@ -1,5 +1,50 @@
 # Changelog
 
+## 4.0.0
+
+The plugin stops holding secrets of any kind. Unlocking, title search, and the
+master password are all KeePassXC's business now.
+
+### Added
+
+- **One-key unlock.** A locked or stopped KeePassXC gets a button and `Enter`:
+  the helper sends the protocol's `triggerUnlock` flag (or launches KeePassXC
+  with the configured database), KeePassXC raises **its own** master-password
+  dialog, and the panel follows the state push the moment the vault opens. A
+  search typed while the vault was shut runs by itself after the unlock.
+- **Title search through the Secret Service.** When KeePassXC owns
+  `org.freedesktop.secrets` (*Settings > Secret Service Integration*), the
+  daemon builds a search index from the attributes KeePassXC publishes there —
+  title, username, URL, path, UUID, never a password — and merges title hits
+  into the same ranked result list. Copying an index hit resolves through the
+  browser protocol by UUID, so no secret ever crosses D-Bus. When something
+  else owns the bus name, the panel's footer says who, and the search falls
+  back to URL and path exactly as before.
+- **A resident daemon.** `serve` replaces `watch`: the same state stream to the
+  bar, plus a private request socket
+  (`$XDG_RUNTIME_DIR/omarchy-keepassxc/bridge.sock`, 0600) every other command
+  routes through. One connection, one handshake, one `test-associate` — a
+  search no longer pays for a fresh socket per keystroke. Commands still work
+  without the daemon; they fall back to the direct path.
+
+### Removed
+
+- **The master-password title search (`cliSearch`).** The panel's password
+  field, the `mlock`ed passphrase agent, `vault.rs`, and the `vault *` commands
+  are gone. The one feature that ever saw the master password has been replaced
+  by one that cannot: the Secret Service index above. The `cliSearch` and
+  `cliIdleSec` settings were dropped from the manifest.
+
+### Fixed
+
+- Copying an entry found by title no longer depends on the search term also
+  matching a URL or path — a miss on the term is retried by UUID.
+
+### Dependencies
+
+- `zbus` (blocking, no async runtime) for the Secret Service enumeration and
+  owner detection; it replaces a `busctl` shell-out.
+
 ## 3.0.0
 
 ### Changed

@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "christestet.keepassxc",
   "name": "KeePassXC",
-  "version": "3.0.0",
+  "version": "4.0.0",
   "author": "christestet",
   "license": "MIT",
-  "description": "Find logins, copy passwords and TOTP codes, and lock the vault from the Omarchy bar. Talks KeePassXC's browser protocol, so the master password never leaves KeePassXC \u2014 with an opt-in title search for entries that carry no URL.",
+  "description": "Find logins, copy passwords and TOTP codes, and unlock or lock the vault from the Omarchy bar. Talks KeePassXC's browser protocol, so the master password never leaves KeePassXC: unlocking raises KeePassXC's own dialog, and titles are matched through its Secret Service integration.",
   "kinds": [
     "bar-widget"
   ],
@@ -14,7 +14,7 @@
   },
   "barWidget": {
     "displayName": "KeePassXC",
-    "description": "Vault state in the bar, with login search, clipboard copies that expire, TOTP, auto-type, and a password generator.",
+    "description": "Vault state in the bar, with login search, one-key unlock through KeePassXC's own dialog, title matches from its Secret Service integration, clipboard copies that expire, TOTP, auto-type, and a password generator.",
     "category": "System",
     "aliases": [
       "keepass",
@@ -32,9 +32,7 @@
       "refreshIntervalSec": 60,
       "generatorLength": 20,
       "generatorSpecial": true,
-      "rememberSearches": true,
-      "cliSearch": false,
-      "cliIdleSec": 300
+      "rememberSearches": true
     },
     "schema": [
       {
@@ -85,23 +83,6 @@
         "type": "boolean",
         "label": "Generate with special characters",
         "defaultValue": true
-      },
-      {
-        "key": "cliSearch",
-        "type": "boolean",
-        "label": "Title search (uses the master password)",
-        "defaultValue": false,
-        "description": "KeePassXC's browser protocol can only match URLs and entry paths. Turning this on lets the panel ask for the master password and search titles through keepassxc-cli instead. Off by default on purpose."
-      },
-      {
-        "key": "cliIdleSec",
-        "type": "integer",
-        "label": "Title search stays open (seconds)",
-        "min": 60,
-        "max": 3600,
-        "step": 60,
-        "defaultValue": 300,
-        "description": "How long the master password is held in memory before the title search locks itself again."
       }
     ]
   }

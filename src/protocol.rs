@@ -242,6 +242,22 @@ impl Connection {
 
     /// Send one encrypted request and return the decrypted reply body.
     pub fn request(&mut self, action: &str, payload: Value) -> Result<Value> {
+        self.dispatch(action, payload, false)
+    }
+
+    /// The same request, with `triggerUnlock` set on the envelope.
+    ///
+    /// The flag rides *outside* the sealed box on purpose:
+    /// `BrowserAction::processClientMessage()` reads `"triggerUnlock"` off the
+    /// unencrypted envelope of any message and raises KeePassXC's own unlock
+    /// dialog before handling the action (verified in 2.7.12). That is the
+    /// whole trick behind native unlocking — the prompt is KeePassXC's own
+    /// window, so the master password still never comes near this process.
+    pub fn request_triggering_unlock(&mut self, action: &str, payload: Value) -> Result<Value> {
+        self.dispatch(action, payload, true)
+    }
+
+    fn dispatch(&mut self, action: &str, payload: Value, trigger_unlock: bool) -> Result<Value> {
         let mut inner = json!({ "action": action });
         if let (Some(target), Some(source)) = (inner.as_object_mut(), payload.as_object()) {
             for (key, value) in source {
@@ -255,12 +271,18 @@ impl Connection {
             .encrypt(&nonce, serde_json::to_vec(&inner)?.as_slice())
             .map_err(|_| BridgeError::new("Could not encrypt the request"))?;
 
-        self.send(&json!({
+        let mut envelope = json!({
             "action": action,
             "message": BASE64.encode(&sealed),
             "nonce": BASE64.encode(nonce.as_slice()),
             "clientID": self.client_id,
-        }))?;
+        });
+        if trigger_unlock {
+            // KeePassXC compares this against the *string* "true"; a JSON bool
+            // is read as an empty QString and silently does nothing.
+            envelope["triggerUnlock"] = json!("true");
+        }
+        self.send(&envelope)?;
 
         let reply = self.receive(action)?;
         raise_for_error(&reply)?;

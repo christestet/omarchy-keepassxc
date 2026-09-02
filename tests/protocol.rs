@@ -266,3 +266,53 @@ fn a_search_never_exposes_a_password() {
     assert!(summaries[0].get("password").is_none());
     assert!(!serde_json::to_string(&summaries).unwrap().contains("hunter2"));
 }
+
+// --- unlocking ------------------------------------------------------------
+
+#[test]
+fn an_unlock_request_carries_the_trigger_on_the_envelope() {
+    // KeePassXC reads triggerUnlock off the *unencrypted* envelope, before it
+    // decrypts anything — sending it inside the box would do nothing at all.
+    let fixture = Fixture::new(
+        json!({ "get-databasehash": { "errorCode": "1", "error": "Database not opened" } }),
+    );
+    let state = fixture.session().request_unlock().expect("unlock");
+    assert_eq!(state["state"], "unlock-requested");
+    assert!(fixture.server.triggered_unlock("get-databasehash"));
+}
+
+#[test]
+fn an_unlock_request_against_an_open_database_reports_unlocked() {
+    let fixture = Fixture::new(json!({ "get-databasehash": { "success": "true", "hash": "db1" } }));
+    let state = fixture.session().request_unlock().expect("unlock");
+    assert_eq!(state["state"], "unlocked");
+    assert!(fixture.server.triggered_unlock("get-databasehash"));
+}
+
+#[test]
+fn silence_while_the_dialog_is_up_is_not_a_failure() {
+    // With its unlock dialog open KeePassXC answers nothing; waiting for a
+    // reply that is not coming must not surface as a broken bridge.
+    let fixture = Fixture::new(json!({ "get-databasehash": Value::Null }));
+    let state = fixture.session().request_unlock().expect("unlock");
+    assert_eq!(state["state"], "unlock-requested");
+    assert_eq!(state["ok"], json!(true));
+}
+
+#[test]
+fn a_copy_miss_on_the_term_is_retried_by_uuid() {
+    // An index hit is listed under a term get-logins cannot repeat: the term
+    // matched a title, and the protocol matches URLs and paths only. The copy
+    // must fall back to the by-uuid handle instead of declaring the entry gone.
+    let other = json!({ "name": "Other", "login": "root", "uuid": "u-1", "password": "x" });
+    let fixture =
+        Fixture::connected(json!({ "get-logins": { "success": "true", "entries": [other] } }));
+    let mut session = fixture.session();
+    let error = omarchy_keepassxc::ops::copy(&mut session, "nas", "u-2", "password", 0)
+        .expect_err("the fake holds no u-2 anywhere");
+    assert_eq!(error.state, "empty");
+    assert_eq!(
+        fixture.server.urls(),
+        vec!["https://nas", "keepassxc://by-path/nas", "keepassxc://by-uuid/u-2"]
+    );
+}
