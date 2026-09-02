@@ -1,5 +1,27 @@
 # Changelog
 
+## 2.0.1
+
+### Fixed
+
+- Searches failed with "association failed" on a correctly connected database.
+  KeePassXC tracks association **per connection**: `get-logins` is refused with
+  error 8 until `test-associate` has succeeded on that same socket. Verified
+  against 2.7.12 and pinned by a test whose stand-in KeePassXC enforces it.
+- The bar icon lagged behind the vault, changing only when the panel was
+  opened. A `watch` helper now holds one socket and reports lock and unlock as
+  they happen; the periodic poll stayed on as a fallback.
+- The watcher runs once per session instead of once per monitor.
+- The locked icon variant was never shown: freedesktop icon lookup silently
+  drops trailing name segments, so `keepassxc-monochrome-light-locked` resolved
+  to plain `keepassxc`. The installed files are used first now.
+- The search field's magnifier glyph was missing.
+
+### Added
+
+- Entries are also looked up by path (`keepassxc://by-path/Group/Title`), the
+  only handle the protocol offers on entries that carry no URL.
+
 ## 2.0.0
 
 The widget stops being a launcher and starts being a password manager surface.

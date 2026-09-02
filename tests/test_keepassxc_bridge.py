@@ -21,9 +21,11 @@ class FakeKeePassXC:
     nonce handling, and the JSON framing rather than a mock of them.
     """
 
-    def __init__(self, replies, notifications=()):
+    def __init__(self, replies, notifications=(), require_test_associate=True):
         self.replies = dict(replies)
         self.notifications = list(notifications)
+        self.require_test_associate = require_test_associate
+        self.associated = False
         self.requests = []
         self.directory = tempfile.TemporaryDirectory()
         self.path = Path(self.directory.name) / bridge.SOCKET_NAME
@@ -85,6 +87,13 @@ class FakeKeePassXC:
         )
         self.requests.append(json.loads(plain))
 
+        # KeePassXC tracks association per connection: get-logins answers with
+        # error 8 until test-associate has succeeded on this very socket.
+        if action == "test-associate":
+            self.associated = True
+        if action == "get-logins" and self.require_test_associate and not self.associated:
+            return [{"action": action, "errorCode": "8", "error": "KeePassXC association failed, try again"}]
+
         reply = self.replies.get(action, {"success": "true"})
         if "errorCode" in reply:
             return [{"action": action, **reply}]
@@ -136,10 +145,11 @@ class ProtocolTest(SocketCase):
         self.assertEqual(server.requests[0], {"action": "get-databasehash"})
 
     def test_request_carries_its_payload(self):
-        server = self.start({"get-logins": {"success": "true", "count": 0, "entries": []}})
+        server = self.start({"get-totp": {"success": "true", "totp": "123456"}})
         with bridge.Connection() as connection:
-            connection.request("get-logins", {"url": "https://example.com"})
-        self.assertEqual(server.requests[0]["url"], "https://example.com")
+            body = connection.request("get-totp", {"uuid": "u-1"})
+        self.assertEqual(body["totp"], "123456")
+        self.assertEqual(server.requests[0]["uuid"], "u-1")
 
     def test_unsolicited_notifications_are_skipped(self):
         # KeePassXC pushes database-locked down the same socket; it must not be
@@ -241,6 +251,88 @@ class SessionTest(SocketCase):
         self.assertEqual(association.name, "Omarchy bar")
         self.assertEqual(stored["db1"].name, "Omarchy bar")
         self.assertEqual(len(base64.b64decode(stored["db1"].id_key)), nacl.KEY_SIZE)
+
+
+class LookupTest(SocketCase):
+    """The rules KeePassXC 2.7.12 actually enforces, pinned down."""
+
+    def associated_session(self, extra_replies):
+        replies = {"get-databasehash": {"success": "true", "hash": "db1"}}
+        replies.update(extra_replies)
+        server = self.start(replies)
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        os.environ["XDG_STATE_HOME"] = home.name
+        bridge.save_associations(bridge.state_path(), {"db1": bridge.Association("Omarchy", "key")})
+        return server
+
+    def test_search_proves_the_association_on_this_connection(self):
+        # Without test-associate first, KeePassXC rejects get-logins outright,
+        # which used to surface as "not connected" on a perfectly good setup.
+        server = self.associated_session(
+            {"get-logins": {"success": "true", "count": 0, "entries": []}}
+        )
+        with bridge.Session() as session:
+            session.find("example.com")
+        actions = [request["action"] for request in server.requests]
+        self.assertIn("test-associate", actions)
+        self.assertLess(actions.index("test-associate"), actions.index("get-logins"))
+
+    def test_association_is_proven_once_per_connection(self):
+        server = self.associated_session(
+            {"get-logins": {"success": "true", "count": 0, "entries": []}}
+        )
+        with bridge.Session() as session:
+            session.find("example.com")
+            session.find("other.com")
+        actions = [request["action"] for request in server.requests]
+        self.assertEqual(actions.count("test-associate"), 1)
+
+    def test_a_bare_term_is_looked_up_as_site_and_as_entry_path(self):
+        # Entries without a URL are reachable only through by-path; KeePassXC
+        # never matches a title.
+        server = self.associated_session(
+            {"get-logins": {"success": "true", "count": 0, "entries": []}}
+        )
+        with bridge.Session() as session:
+            session.find("Servers/NAS")
+        urls = [request["url"] for request in server.requests if request["action"] == "get-logins"]
+        self.assertEqual(urls, ["https://Servers/NAS", "keepassxc://by-path/Servers/NAS"])
+
+    def test_an_explicit_url_is_used_verbatim(self):
+        server = self.associated_session(
+            {"get-logins": {"success": "true", "count": 0, "entries": []}}
+        )
+        with bridge.Session() as session:
+            session.find("ssh://box.lan")
+        urls = [request["url"] for request in server.requests if request["action"] == "get-logins"]
+        self.assertEqual(urls, ["ssh://box.lan"])
+
+    def test_results_from_both_lookups_are_merged_once(self):
+        entry = {"name": "NAS", "login": "root", "uuid": "u-1", "password": "x"}
+        server = self.associated_session(
+            {"get-logins": {"success": "true", "count": 1, "entries": [entry]}}
+        )
+        with bridge.Session() as session:
+            found = session.find("nas")
+        self.assertEqual(len(found), 1)
+        self.assertEqual(len([r for r in server.requests if r["action"] == "get-logins"]), 2)
+
+    def test_snapshot_reports_locked_without_claiming_an_association(self):
+        self.start({"get-databasehash": {"errorCode": "1", "error": "Database not opened"}})
+        with tempfile.TemporaryDirectory() as home:
+            os.environ["XDG_STATE_HOME"] = home
+            with bridge.Session() as session:
+                state = session.snapshot()
+        self.assertEqual(state["state"], "locked")
+        self.assertIsNone(state["associated"])
+
+    def test_snapshot_forgets_the_association_when_the_database_changes(self):
+        server = self.associated_session({})
+        with bridge.Session() as session:
+            self.assertTrue(session.snapshot()["associated"])
+            server.replies["get-databasehash"] = {"success": "true", "hash": "db2"}
+            self.assertFalse(session.snapshot()["associated"])
 
 
 class StorageTest(unittest.TestCase):

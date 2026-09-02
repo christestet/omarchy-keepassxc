@@ -26,7 +26,7 @@ request. You can revoke the plugin at any time in KeePassXC under
 
 | In the panel | |
 |---|---|
-| Search | Type a site (`github.com`) and get its logins |
+| Search | Type a site (`github.com`) or an entry path (`Servers/NAS`) |
 | Per row | Copy username, copy password, copy TOTP |
 | Recent | The sites you looked up last, one click away |
 | Generate | A password from `keepassxc-cli`, straight to the clipboard |
@@ -76,14 +76,33 @@ The connection is stored per database, so a second vault asks once as well.
 
 ## Searching
 
-KeePassXC's browser protocol matches entries **by URL**, exactly as it does for
-the browser extension. `github.com` finds the entry whose URL points at GitHub;
-a free-text search over every entry title is not something the protocol offers,
-because it never exposes the whole vault to a client.
+KeePassXC decides what a client may find, and its rule is narrow. From
+`BrowserService::shouldIncludeEntry` in 2.7.12, an entry matches only through:
 
-So: give the entries you want to reach from the bar a URL. For a server or an
-appliance the scheme is up to you — `ssh://box.lan` and `https://box.lan` both
-work, and typing `box.lan` in the panel searches `https://box.lan`.
+1. its **URL** or one of its **additional URLs**,
+2. `keepassxc://by-uuid/<uuid>`,
+3. `keepassxc://by-path/<Group/Title>` — the entry's full path, matched exactly.
+
+**Titles are never searched**, and there is no way to list the vault. That is a
+deliberate property of the protocol, not a gap in this plugin: a client never
+gets to enumerate what it was not asked about.
+
+So a typed term is looked up two ways at once:
+
+| You type | Looked up as |
+|---|---|
+| `github.com` | `https://github.com` **and** `keepassxc://by-path/github.com` |
+| `Servers/NAS` | `https://Servers/NAS` **and** `keepassxc://by-path/Servers/NAS` |
+| `ssh://box.lan` | `ssh://box.lan` — anything with a scheme is used verbatim |
+
+For entries that carry no URL you therefore have three options, in the order
+they are worth doing:
+
+- **Give the entry a URL.** `ssh://box.lan`, `https://box.lan`, anything. This
+  also makes the entry work in the browser extension and in auto-type.
+- **Type its path**, exactly as it sits in the tree: `Servers/NAS`.
+- **Use auto-type** (`Ctrl+Enter`): KeePassXC's own global auto-type does search
+  titles, and it types the credentials rather than handing them over.
 
 The first time an entry is handed over, KeePassXC asks you to allow it. Tick
 *Remember this decision* to be asked only once per entry.
@@ -105,6 +124,12 @@ What the plugin can reach is what KeePassXC hands it, and no more:
   2.2 the flag does not exist; the panel says so on the copy notice.
 - **Copies expire.** After `clipboardClearSec` seconds the clipboard is cleared,
   but only if it still holds what the plugin put there.
+- **One idle process, no vault data in it.** A single `watch` helper keeps one
+  socket open so the bar icon follows the vault the moment it locks or unlocks,
+  instead of catching up on the next poll. It runs once per session — not once
+  per monitor — holds a hash, a connection name and a public key, and dies with
+  the shell (`setpriv --pdeathsig`). A short-lived poll every minute is the
+  fallback if it ever stops.
 - **State on disk is not secret.** `~/.local/state/omarchy/keepassxc/` holds the
   connection name and its public key (`associations.json`, mode 0600) and, if
   enabled, the last few search terms (`recent.json`). No entry data, ever.
@@ -145,6 +170,8 @@ bindd = SUPER CTRL SHIFT, K, Lock vault, exec, omarchy-shell christestet.keepass
 
 - **The vault must be unlocked.** A locked database answers nothing, by design;
   the panel offers to open KeePassXC instead.
+- **Titles are not searchable.** See above — the protocol matches URLs and
+  paths only.
 - **Auto-type depends on KeePassXC.** The plugin asks KeePassXC to auto-type
   into the focused window; whether that works on Wayland is up to KeePassXC's
   own auto-type support and your compositor.

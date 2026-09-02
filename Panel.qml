@@ -72,6 +72,18 @@ Panel {
   readonly property bool showRecent: ready && rememberSearches && filterText === "" && recent.length > 0
   readonly property var rows: showRecent ? recent : entries
   readonly property string helperPath: decodeURIComponent(String(Qt.resolvedUrl("keepassxc_bridge.py")).replace(/^file:\/\//, ""))
+
+  // A bar surface exists per monitor, so this widget is live once per screen —
+  // and a watcher per screen would be one idle process per screen watching the
+  // same vault. The instance on the first screen owns it; the others read the
+  // state their own fallback poll brings in. Unknown screen means no watcher
+  // rather than a duplicate: the poll still keeps the icon right.
+  readonly property var ownScreen: button.QsWindow.window ? button.QsWindow.window.screen : null
+  readonly property bool watchOwner: {
+    var screens = Quickshell.screens
+    if (!ownScreen || !screens || screens.length === 0) return false
+    return String(ownScreen.name || "") === String(screens[0].name || "")
+  }
   readonly property string searchUrl: filterText.indexOf("://") >= 0 ? filterText : "https://" + filterText
 
   implicitWidth: button.implicitWidth
@@ -115,13 +127,25 @@ Panel {
 
   function applyStatus(payload) {
     vaultState = String(payload.state || "error")
-    appVersion = String(payload.version || "")
+    appVersion = String(payload.appVersion || "")
     associated = payload.associated === true
     associationName = String(payload.associationName || "")
     recent = Array.isArray(payload.recent) ? payload.recent : []
     // Rows built from a stale unlock are meaningless once the vault closes.
     if (!ready) clearResults()
     if (showRecent) selectedIndex = Math.min(selectedIndex, Math.max(0, recent.length - 1))
+  }
+
+  function applyStatusPayload(payload, fallbackError) {
+    if (payload.ok === true) {
+      applyStatus(payload)
+      lastError = ""
+      return
+    }
+    vaultState = "error"
+    associated = false
+    clearResults()
+    lastError = String(payload.error || fallbackError || "Could not reach KeePassXC").trim()
   }
 
   function clearResults() {
@@ -401,6 +425,10 @@ Panel {
 
   Component.onCompleted: refresh()
 
+  // Ownership is only known once the widget has a window, and it changes when
+  // monitors come and go.
+  onWatchOwnerChanged: watchProc.running = watchOwner
+
   onOpenedChanged: if (opened) {
     filterText = ""
     clearResults()
@@ -411,6 +439,8 @@ Panel {
     Qt.callLater(function() { keys.forceActiveFocus() })
   }
 
+  // Fallback only: the watcher carries state changes. This catches the case
+  // where it died between restarts, and costs one short-lived process a minute.
   Timer {
     interval: (root.opened ? 5 : root.refreshIntervalSec) * 1000
     repeat: true
@@ -448,17 +478,31 @@ Panel {
     stdout: StdioCollector { id: statusOut; waitForEnd: true }
     stderr: StdioCollector { id: statusErr; waitForEnd: true }
     onExited: function(code) {
-      var payload = root.parsePayload(statusOut.text)
-      if (payload.ok === true) {
-        root.applyStatus(payload)
-        root.lastError = ""
-      } else {
-        root.vaultState = "error"
-        root.associated = false
-        root.clearResults()
-        root.lastError = String(payload.error || statusErr.text || "Could not reach KeePassXC").trim()
-      }
+      root.applyStatusPayload(root.parsePayload(statusOut.text), statusErr.text)
     }
+  }
+
+  // KeePassXC announces lock and unlock on its socket, so the bar icon can
+  // follow the vault instead of catching up on the next poll. One parked
+  // socket costs less than waking a fresh interpreter every few seconds, and
+  // it is the only long-lived piece of this plugin.
+  Process {
+    id: watchProc
+    // setpriv ties the watcher's life to the shell's, the way the shell's own
+    // clipboard watchers are wired; a shell that dies cannot leave one behind.
+    command: ["setpriv", "--pdeathsig", "TERM", "/usr/bin/python3", root.helperPath, "watch"]
+    stdout: SplitParser {
+      onRead: function(line) { root.applyStatusPayload(root.parsePayload(line), "") }
+    }
+    onExited: if (root.watchOwner) watchRestart.restart()
+  }
+
+  // A watcher can end for good reasons (KeePassXC quit, a plugin reload) and
+  // bad ones. Either way the panel wants it back, without a tight respawn loop.
+  Timer {
+    id: watchRestart
+    interval: 4000
+    onTriggered: if (root.watchOwner && !watchProc.running) watchProc.running = true
   }
 
   Process {
@@ -692,7 +736,7 @@ Panel {
                 id: searchText
                 textFormat: Text.PlainText
                 width: Math.min(implicitWidth, parent.width - caret.width - parent.spacing)
-                text: root.filterText || "Search by site, e.g. github.com"
+                text: root.filterText || "Site or path, e.g. github.com"
                 color: root.filterText ? root.foreground : root.dim
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.body
@@ -850,8 +894,10 @@ Panel {
             textFormat: Text.PlainText
             text: {
               if (root.searching) return "Searching…"
-              if (root.filterText.trim().length < 2) return "Type a site to find its logins. KeePassXC matches entries by URL, so github.com finds the entry whose URL points there."
-              if (root.queriedTerm !== "") return "No entries for " + root.queriedTerm
+              if (root.filterText.trim().length < 2)
+                return "Type a site — github.com — or an entry path — Servers/NAS.\nKeePassXC matches on URL and path, never on title alone."
+              if (root.queriedTerm !== "")
+                return "Nothing for “" + root.queriedTerm + "”.\nKeePassXC only finds an entry by its URL or its full Group/Title path. For an entry without a URL, try the path — or use Auto-type, which searches titles."
               return "Keep typing…"
             }
             color: root.dim

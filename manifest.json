@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "christestet.keepassxc",
   "name": "KeePassXC",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "author": "christestet",
   "license": "MIT",
   "description": "Find logins, copy passwords and TOTP codes, and lock the vault from the Omarchy bar. Talks KeePassXC's browser protocol, so the master password never leaves KeePassXC.",

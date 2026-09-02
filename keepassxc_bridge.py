@@ -37,10 +37,15 @@ import keepassxc_nacl as nacl
 VERSION = 1
 CLIENT_NAME = "Omarchy"
 SOCKET_NAME = "org.keepassxc.KeePassXC.BrowserServer"
+ENTRY_PATH_SCHEME = "keepassxc://by-path/"
 
 STATUS_TIMEOUT = 4.0
 ACTION_TIMEOUT = 60.0
 ASSOCIATE_TIMEOUT = 180.0
+# How long `watch` blocks waiting for KeePassXC to push a state change before
+# asking on its own, and how long it waits before reconnecting after a drop.
+WATCH_POLL_SECONDS = 3.0
+WATCH_RETRY_SECONDS = 5.0
 
 DEFAULT_CLIPBOARD_CLEAR_SECONDS = 25
 MAX_RECENT = 8
@@ -367,6 +372,27 @@ class Connection:
     def public_key_b64(self) -> str:
         return b64(self._public)
 
+    def wait_for_push(self, timeout: float) -> bool:
+        """Block until KeePassXC pushes something, or `timeout` elapses.
+
+        KeePassXC announces `database-locked` / `database-unlocked` on the same
+        socket, which is what makes the bar icon flip the moment the vault
+        does. The return value only says whether something arrived — the
+        caller re-reads the state either way, so a missed or unknown
+        notification costs latency, never correctness.
+        """
+        self._socket.settimeout(timeout)
+        try:
+            chunk = self._socket.recv(65536)
+        except socket.timeout:
+            return False
+        except OSError as error:
+            raise BridgeError(f"Could not talk to KeePassXC: {error}") from error
+        if not chunk:
+            raise BridgeError("KeePassXC closed the connection", state="stopped")
+        self._buffer += chunk[:MAX_READ_BYTES]
+        return True
+
 
 def raise_for_error(message: dict[str, Any]) -> None:
     if "errorCode" not in message and message.get("success") not in ("false", False):
@@ -403,6 +429,7 @@ class Session:
         self.path = state_path()
         self.associations = load_associations(self.path)
         self._database_hash: str | None = None
+        self._verified = False
 
     def __enter__(self) -> "Session":
         return self
@@ -435,11 +462,27 @@ class Session:
             return False
         try:
             self.connection.request("test-associate", association.as_key())
+            self._verified = True
             return True
         except BridgeError as error:
             if error.state in ("unassociated", "denied"):
                 return False
             raise
+
+    def ensure_associated(self) -> Association:
+        """Prove the association on *this* connection before asking for entries.
+
+        KeePassXC tracks association per open socket, not per stored key: a
+        connection that has not sent `test-associate` gets error 8 from
+        `get-logins` even though the key in the database is perfectly good.
+        Verified against 2.7.12 — without this, every search fails as
+        "association failed" and the panel blames a connection that is fine.
+        """
+        association = self.require_association()
+        if not self._verified:
+            self.connection.request("test-associate", association.as_key())
+            self._verified = True
+        return association
 
     def associate(self) -> Association:
         """Ask KeePassXC to store a new identity for this client.
@@ -457,10 +500,45 @@ class Session:
         association = Association(name, b64(id_public))
         self.associations[self.database_hash()] = association
         save_associations(self.path, self.associations)
+        self._verified = True
         return association
 
+    def snapshot(self) -> dict[str, Any]:
+        """Current vault state, re-read rather than remembered.
+
+        The database hash changes across a lock/unlock cycle and across a
+        switch to another database, so nothing here may come from the cache
+        `database_hash()` keeps for a single command.
+        """
+        self.connection.set_timeout(STATUS_TIMEOUT)
+        try:
+            body = self.connection.request("get-databasehash")
+        except BridgeError as error:
+            if error.state != "locked":
+                raise
+            self._database_hash = None
+            self._verified = False
+            return {"ok": True, "state": "locked", "appVersion": self.connection.app_version,
+                    "associated": None, "recent": load_recent(recent_path())}
+
+        database_hash = str(body.get("hash", ""))
+        if database_hash != self._database_hash:
+            self._database_hash = database_hash
+            self._verified = False
+        association = self.associations.get(database_hash)
+        associated = (self._verified or self.verify()) if association else False
+        return {
+            "ok": True,
+            "state": "unlocked",
+            "appVersion": self.connection.app_version,
+            "associated": associated,
+            "associationName": association.name if association and associated else "",
+            "databaseHash": database_hash,
+            "recent": load_recent(recent_path()),
+        }
+
     def logins(self, url: str) -> list[dict[str, Any]]:
-        association = self.require_association()
+        association = self.ensure_associated()
         self.connection.set_timeout(ACTION_TIMEOUT)
         try:
             body = self.connection.request(
@@ -478,6 +556,20 @@ class Session:
             raise
         entries = body.get("entries")
         return [entry for entry in entries if isinstance(entry, dict)] if isinstance(entries, list) else []
+
+    def find(self, term: str) -> list[dict[str, Any]]:
+        """Every way KeePassXC lets a client name an entry, merged.
+
+        A term without a scheme is looked up twice: as a site, and as an entry
+        path. The second is the only handle on entries that carry no URL —
+        KeePassXC matches `keepassxc://by-path/` against `Group/Title`
+        exactly, and matches nothing at all against a title on its own.
+        """
+        found: dict[str, dict[str, Any]] = {}
+        for url in lookup_urls(term):
+            for entry in self.logins(url):
+                found.setdefault(str(entry.get("uuid", "")), entry)
+        return list(found.values())
 
     def totp(self, uuid: str) -> str:
         self.connection.set_timeout(ACTION_TIMEOUT)
@@ -501,6 +593,16 @@ def normalize_url(term: str) -> str:
     if "://" in value:
         return value
     return "https://" + value.lstrip("/")
+
+
+def lookup_urls(term: str) -> list[str]:
+    """The URLs one typed term should be tried as."""
+    value = term.strip()
+    if not value:
+        raise BridgeError("No search term given")
+    if "://" in value:
+        return [value]
+    return ["https://" + value.lstrip("/"), ENTRY_PATH_SCHEME + value.strip("/")]
 
 
 def entry_summary(entry: dict[str, Any]) -> dict[str, Any]:
@@ -638,7 +740,7 @@ def command_status(args: argparse.Namespace) -> dict[str, Any]:
                 return {
                     "ok": True,
                     "state": "locked",
-                    "version": version,
+                    "appVersion": version,
                     "associated": None,
                     "databaseHash": "",
                     "recent": load_recent(recent_path()),
@@ -649,7 +751,7 @@ def command_status(args: argparse.Namespace) -> dict[str, Any]:
             return {
                 "ok": True,
                 "state": "unlocked",
-                "version": version,
+                "appVersion": version,
                 "associated": associated,
                 "associationName": association.name if association and associated else "",
                 "databaseHash": database_hash,
@@ -660,7 +762,7 @@ def command_status(args: argparse.Namespace) -> dict[str, Any]:
             return {
                 "ok": True,
                 "state": error.state,
-                "version": "",
+                "appVersion": "",
                 "associated": None,
                 "recent": load_recent(recent_path()),
             }
@@ -679,7 +781,7 @@ def command_associate(_: argparse.Namespace) -> dict[str, Any]:
 def command_search(args: argparse.Namespace) -> dict[str, Any]:
     url = normalize_url(args.term)
     with Session(STATUS_TIMEOUT) as session:
-        entries = session.logins(url)
+        entries = session.find(args.term)
         if args.remember and entries:
             remember_term(args.term.strip())
         return {
@@ -693,9 +795,8 @@ def command_search(args: argparse.Namespace) -> dict[str, Any]:
 
 def command_copy(args: argparse.Namespace) -> dict[str, Any]:
     """Copy one field of one entry, without ever printing it."""
-    url = normalize_url(args.term)
     with Session(STATUS_TIMEOUT) as session:
-        entry = pick_entry(session.logins(url), args.uuid)
+        entry = pick_entry(session.find(args.term), args.uuid)
 
         if args.field == "username":
             value = str(entry.get("login", ""))
@@ -716,6 +817,61 @@ def command_copy(args: argparse.Namespace) -> dict[str, Any]:
             "clearAfter": args.clear_after,
             "sensitive": sensitive,
         }
+
+
+def emit(payload: dict[str, Any]) -> None:
+    """Write one state line, or give up if nobody is reading any more."""
+    try:
+        print(json.dumps({"version": VERSION, **payload}, separators=(",", ":")), flush=True)
+    except (BrokenPipeError, ValueError) as error:
+        raise SystemExit(0) from error
+
+
+def watch_forever(interval: float) -> int:
+    """Print a JSON line whenever the vault state changes, until killed.
+
+    This is the one long-lived piece of the plugin, and it stays that way for a
+    reason: polling the state from a fresh process is a 22 MB interpreter start
+    every few seconds, while one socket parked in `recv` is idle memory and
+    reacts the instant KeePassXC locks or unlocks. It holds no vault data — a
+    hash, a connection name, and a public key.
+    """
+    previous: str | None = None
+
+    def publish(payload: dict[str, Any]) -> str:
+        # Only changes are worth a line; the panel redraws on every one.
+        signature = json.dumps(
+            [payload.get("state"), payload.get("associated"), payload.get("associationName")],
+            sort_keys=True,
+        )
+        emit(payload)
+        return signature
+
+    while True:
+        try:
+            with Session(STATUS_TIMEOUT) as session:
+                state = session.snapshot()
+                previous = publish(state)
+                while True:
+                    session.connection.wait_for_push(interval)
+                    state = session.snapshot()
+                    signature = json.dumps(
+                        [state.get("state"), state.get("associated"), state.get("associationName")],
+                        sort_keys=True,
+                    )
+                    if signature != previous:
+                        previous = publish(state)
+        except BridgeError as error:
+            payload = {"ok": True, "state": error.state, "appVersion": "", "associated": None,
+                       "recent": load_recent(recent_path())}
+            if error.state not in ("stopped", "locked"):
+                payload = {"ok": False, "state": error.state, "error": str(error)}
+            signature = json.dumps([payload.get("state"), payload.get("associated"), None], sort_keys=True)
+            if signature != previous:
+                previous = publish(payload)
+        except OSError as error:
+            emit({"ok": False, "state": "error", "error": str(error)})
+        time.sleep(WATCH_RETRY_SECONDS)
 
 
 def command_forget(args: argparse.Namespace) -> dict[str, Any]:
@@ -740,7 +896,7 @@ def command_autotype(args: argparse.Namespace) -> dict[str, Any]:
     if args.delay > 0:
         time.sleep(min(args.delay, 5.0))
     with Session(ACTION_TIMEOUT) as session:
-        session.require_association()
+        session.ensure_associated()
         session.connection.request("request-autotype", {"search": term})
         return {"ok": True, "state": "unlocked", "search": term}
 
@@ -811,6 +967,9 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     subparsers.add_parser("status", help="Report running/locked/connected state")
+
+    watch = subparsers.add_parser("watch", help="Stream one JSON line per state change until killed")
+    watch.add_argument("--interval", type=float, default=WATCH_POLL_SECONDS)
     subparsers.add_parser("associate", help="Register this client with the open database")
     subparsers.add_parser("lock", help="Lock the open database")
 
@@ -859,6 +1018,10 @@ COMMANDS = {
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "watch":
+        # Streams many lines instead of returning one payload, so it never
+        # reaches the single-answer path below.
+        return watch_forever(max(0.5, min(args.interval, 60.0)))
     try:
         payload = {"version": VERSION, **COMMANDS[args.command](args)}
         exit_code = 0
