@@ -1,3 +1,7 @@
+# Legacy configuration. Prefer the widget settings (Setup > Plugins), which
+# cover the database path plus clipboard, generator, and refresh behavior.
+# This file is only read when the `databasePath` setting is empty.
+#
 # Path to the KeePass database opened when KeePassXC is not already running.
 # A path beginning with ~/ is supported.
 database_path=~/Documents/example.kdbx

@@ -2,23 +2,88 @@
   "schemaVersion": 1,
   "id": "christestet.keepassxc",
   "name": "KeePassXC",
-  "version": "1.1.0",
+  "version": "2.0.0",
   "author": "christestet",
   "license": "MIT",
-  "description": "Open or focus KeePassXC from the Omarchy bar without accessing vault data or credentials.",
+  "description": "Find logins, copy passwords and TOTP codes, and lock the vault from the Omarchy bar. Talks KeePassXC's browser protocol, so the master password never leaves KeePassXC.",
   "kinds": [
     "bar-widget"
   ],
   "entryPoints": {
-    "barWidget": "BarWidget.qml"
+    "barWidget": "Panel.qml"
   },
   "barWidget": {
     "displayName": "KeePassXC",
-    "description": "Open or focus KeePassXC with an optional locally configured database path.",
+    "description": "Vault state in the bar, with login search, clipboard copies that expire, TOTP, auto-type, and a password generator.",
     "category": "System",
+    "aliases": [
+      "keepass",
+      "keepassxc",
+      "password",
+      "vault",
+      "totp",
+      "2fa"
+    ],
     "allowMultiple": false,
     "defaultSection": "right",
-    "defaults": {},
-    "schema": []
+    "defaults": {
+      "databasePath": "",
+      "clipboardClearSec": 25,
+      "refreshIntervalSec": 60,
+      "generatorLength": 20,
+      "generatorSpecial": true,
+      "rememberSearches": true
+    },
+    "schema": [
+      {
+        "key": "databasePath",
+        "type": "path",
+        "label": "Database file",
+        "defaultValue": "",
+        "description": "Opened when KeePassXC is not running yet. Leave empty to let KeePassXC pick its last database."
+      },
+      {
+        "key": "clipboardClearSec",
+        "type": "integer",
+        "label": "Clear clipboard after (seconds)",
+        "min": 0,
+        "max": 300,
+        "step": 5,
+        "defaultValue": 25,
+        "description": "0 keeps copied secrets on the clipboard until something replaces them."
+      },
+      {
+        "key": "rememberSearches",
+        "type": "boolean",
+        "label": "Remember recent searches",
+        "defaultValue": true,
+        "description": "Offer the sites you looked up last as one-click rows. Only the typed host is stored, under ~/.local/state/omarchy/keepassxc."
+      },
+      {
+        "key": "refreshIntervalSec",
+        "type": "integer",
+        "label": "Status refresh (seconds)",
+        "min": 10,
+        "max": 600,
+        "step": 10,
+        "defaultValue": 60,
+        "description": "How often the bar icon re-checks whether the vault is locked. An open panel always refreshes faster."
+      },
+      {
+        "key": "generatorLength",
+        "type": "integer",
+        "label": "Generated password length",
+        "min": 8,
+        "max": 128,
+        "step": 1,
+        "defaultValue": 20
+      },
+      {
+        "key": "generatorSpecial",
+        "type": "boolean",
+        "label": "Generate with special characters",
+        "defaultValue": true
+      }
+    ]
   }
 }
