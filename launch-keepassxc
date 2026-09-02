@@ -6,4 +6,4 @@
 set -euo pipefail
 
 plugin_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-exec /usr/bin/python3 "$plugin_dir/keepassxc_bridge.py" open "$@"
+exec "$plugin_dir/bin/keepassxc-bridge" open "$@"

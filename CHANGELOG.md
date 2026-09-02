@@ -1,5 +1,28 @@
 # Changelog
 
+## 3.0.0
+
+### Changed
+
+- The helper is now a Rust binary instead of a Python script. The measurements
+  that decided it: a status call went from 37 ms to 0.8 ms, and the long-lived
+  watcher from 21.9 MB resident to 2.9 MB. Building it once with
+  `./scripts/build-helper` is now part of installing the plugin.
+- The NaCl `crypto_box` implementation the Python version carried is gone in
+  favor of the audited `crypto_box` crate.
+
+### Added
+
+- **Title search**, off by default (`cliSearch`). KeePassXC's browser protocol
+  cannot find an entry that has no URL, so this asks for the master password
+  and searches through `keepassxc-cli` instead. The passphrase lives in an
+  `mlock`ed buffer that is wiped on exit, in a process that holds entry paths
+  and nothing else, and that locks itself again after `cliIdleSec` seconds, on
+  Lock, or when the shell exits. It reads the database file, so it works while
+  KeePassXC itself is locked.
+- Boolean settings now accept the strings `omarchy bar set` writes without
+  `--json`, so a checkbox and a command line mean the same thing.
+
 ## 2.0.1
 
 ### Fixed

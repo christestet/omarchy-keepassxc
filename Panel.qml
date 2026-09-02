@@ -37,8 +37,12 @@ Panel {
   readonly property int clipboardClearSec: boundedInt(setting("clipboardClearSec", 25), 0, 300)
   readonly property int refreshIntervalSec: boundedInt(setting("refreshIntervalSec", 60), 10, 600)
   readonly property int generatorLength: boundedInt(setting("generatorLength", 20), 8, 128)
-  readonly property bool generatorSpecial: setting("generatorSpecial", true) !== false
-  readonly property bool rememberSearches: setting("rememberSearches", true) !== false
+  readonly property bool generatorSpecial: boolSetting("generatorSpecial", true)
+  readonly property bool rememberSearches: boolSetting("rememberSearches", true)
+  // Opt-in, and off by default: title search is the one feature that needs the
+  // master password, so it stays a decision the user makes on purpose.
+  readonly property bool cliSearch: boolSetting("cliSearch", false)
+  readonly property int cliIdleSec: boundedInt(setting("cliIdleSec", 300), 60, 3600)
 
   // --- state ---------------------------------------------------------------
   // One token rather than a set of booleans that could disagree:
@@ -61,6 +65,15 @@ Panel {
   property bool cursorActive: false
   property bool caretOn: true
 
+  // The opt-in title search runs against a separate agent holding the master
+  // password: "off" | "locked" | "unlocked".
+  property string titleState: "off"
+  property int titleCount: 0
+  property bool titleMemoryLocked: false
+  property bool askingPassphrase: false
+  property var titleEntries: []
+  property bool helperMissing: false
+
   property string notice: ""
   property bool noticeIsError: false
   property int clipboardSecondsLeft: 0
@@ -69,9 +82,15 @@ Panel {
   readonly property bool ready: vaultState === "unlocked" && associated
   readonly property bool busy: actionProc.running
   readonly property bool searching: searchProc.running
-  readonly property bool showRecent: ready && rememberSearches && filterText === "" && recent.length > 0
-  readonly property var rows: showRecent ? recent : entries
-  readonly property string helperPath: decodeURIComponent(String(Qt.resolvedUrl("keepassxc_bridge.py")).replace(/^file:\/\//, ""))
+  readonly property bool showRecent: searchable && rememberSearches && filterText === "" && recent.length > 0
+  // Both lookups feed one list. A row remembers where it came from, because
+  // copying from the browser protocol and from the agent are different calls.
+  readonly property var rows: showRecent ? recent : entries.concat(titleEntries)
+  readonly property bool titleReady: cliSearch && titleState === "unlocked"
+  // Either source can carry the search. The title agent reads the database
+  // file directly, so it keeps working while KeePassXC itself is locked.
+  readonly property bool searchable: ready || titleReady
+  readonly property string helperPath: decodeURIComponent(String(Qt.resolvedUrl("bin/keepassxc-bridge")).replace(/^file:\/\//, ""))
 
   // A bar surface exists per monitor, so this widget is live once per screen —
   // and a watcher per screen would be one idle process per screen watching the
@@ -90,6 +109,18 @@ Panel {
   implicitHeight: button.implicitHeight
 
   // --- helpers -------------------------------------------------------------
+
+  // `omarchy bar set` writes plain strings unless it is given --json, so a
+  // checkbox in the settings UI and the same value typed on the command line
+  // arrive as different types. Both mean the same thing here.
+  function boolSetting(name, fallback) {
+    var value = setting(name, fallback)
+    if (typeof value === "boolean") return value
+    var text = String(value).trim().toLowerCase()
+    if (text === "true" || text === "1" || text === "yes") return true
+    if (text === "false" || text === "0" || text === "no") return false
+    return fallback === true
+  }
 
   function boundedInt(value, low, high) {
     var number = parseInt(String(value), 10)
@@ -121,7 +152,7 @@ Panel {
 
   function refresh() {
     if (statusProc.running) return
-    statusProc.command = ["/usr/bin/python3", helperPath, "status"]
+    statusProc.command = [helperPath, "status"]
     statusProc.running = true
   }
 
@@ -150,9 +181,40 @@ Panel {
 
   function clearResults() {
     entries = []
+    titleEntries = []
     queriedTerm = ""
     searchedTerm = ""
     selectedIndex = 0
+  }
+
+  // --- title search (opt-in, master password) ------------------------------
+
+  function refreshTitleSearch() {
+    if (!cliSearch) { titleState = "off"; return }
+    if (titleStatusProc.running) return
+    titleStatusProc.command = [helperPath, "vault", "status"]
+    titleStatusProc.running = true
+  }
+
+  function unlockTitleSearch(passphrase) {
+    if (!cliSearch || titleUnlockProc.running) return
+    titleUnlockProc.passphrase = passphrase
+    // An empty path is not an error here: the helper falls back to the legacy
+    // config file before it gives up.
+    titleUnlockProc.command = [helperPath, "vault", "unlock",
+      "--database", databasePath, "--idle", String(cliIdleSec)]
+    titleUnlockProc.running = true
+  }
+
+  function lockTitleSearch() {
+    if (!cliSearch) return
+    runAction("vault-lock", ["vault", "lock"])
+  }
+
+  function runTitleSearch(term) {
+    if (!titleReady || titleSearchProc.running) return
+    titleSearchProc.command = [helperPath, "vault", "search", term]
+    titleSearchProc.running = true
   }
 
   // --- search --------------------------------------------------------------
@@ -175,7 +237,7 @@ Panel {
     if (!ready || term.length < 2 || searchProc.running) return
     searchedTerm = term
     lastError = ""
-    var command = ["/usr/bin/python3", helperPath, "search", term]
+    var command = [helperPath, "search", term]
     if (rememberSearches) command.push("--remember")
     searchProc.command = command
     searchProc.running = true
@@ -187,12 +249,22 @@ Panel {
     if (actionProc.running) return
     pendingAction = name
     lastError = ""
-    actionProc.command = ["/usr/bin/python3", helperPath].concat(args)
+    actionProc.command = [helperPath].concat(args)
     actionProc.running = true
   }
 
   function copyField(entry, field) {
-    if (!entry || !entry.uuid || queriedTerm === "") return
+    if (!entry || !entry.uuid) return
+    if (entry.source === "cli") {
+      runAction("copy:" + field, [
+        "vault", "copy",
+        "--path", String(entry.path),
+        "--field", field,
+        "--clear-after", String(clipboardClearSec)
+      ])
+      return
+    }
+    if (queriedTerm === "") return
     if (field === "totp" && !entry.hasTotp) {
       showNotice("This entry has no TOTP", true)
       return
@@ -220,7 +292,10 @@ Panel {
     runAction("generate", args)
   }
 
-  function lockVault() { if (vaultState === "unlocked") runAction("lock", ["lock"]) }
+  function lockVault() {
+    if (titleReady) lockTitleSearch()
+    if (vaultState === "unlocked") runAction("lock", ["lock"])
+  }
   function connectVault() { runAction("associate", ["associate"]) }
   function openApp() { runAction("open", ["open", "--database", databasePath]) }
 
@@ -268,7 +343,9 @@ Panel {
   // --- rows ----------------------------------------------------------------
 
   function selectedEntry() {
-    return !showRecent && selectedIndex >= 0 && selectedIndex < entries.length ? entries[selectedIndex] : null
+    if (showRecent || selectedIndex < 0 || selectedIndex >= rows.length) return null
+    var row = rows[selectedIndex]
+    return row && typeof row === "object" ? row : null
   }
 
   function move(delta) {
@@ -291,6 +368,25 @@ Panel {
   function handleKey(event) {
     var ctrl = (event.modifiers & Qt.ControlModifier) !== 0
     var shift = (event.modifiers & Qt.ShiftModifier) !== 0
+
+    // While the passphrase field owns the keyboard, only Escape belongs to the
+    // panel; everything else is the password being typed.
+    if (askingPassphrase && passphraseField.activeFocus) {
+      if (event.key === Qt.Key_Escape) {
+        askingPassphrase = false
+        passphraseField.text = ""
+        Qt.callLater(function() { keys.forceActiveFocus() })
+        event.accepted = true
+      }
+      return
+    }
+
+    if (ctrl && shift && event.key === Qt.Key_U) {
+      if (cliSearch && titleState === "locked") askingPassphrase = true
+      else if (titleReady) lockTitleSearch()
+      event.accepted = true
+      return
+    }
 
     if (ctrl && event.key === Qt.Key_R) { refresh(); event.accepted = true; return }
     if (ctrl && event.key === Qt.Key_G) { generatePassword(); event.accepted = true; return }
@@ -423,13 +519,18 @@ Panel {
 
   // --- lifecycle -----------------------------------------------------------
 
-  Component.onCompleted: refresh()
+  Component.onCompleted: {
+    refresh()
+    refreshTitleSearch()
+  }
 
   // Ownership is only known once the widget has a window, and it changes when
   // monitors come and go.
   onWatchOwnerChanged: watchProc.running = watchOwner
 
   onOpenedChanged: if (opened) {
+    refreshTitleSearch()
+    askingPassphrase = false
     filterText = ""
     clearResults()
     cursorActive = false
@@ -478,6 +579,14 @@ Panel {
     stdout: StdioCollector { id: statusOut; waitForEnd: true }
     stderr: StdioCollector { id: statusErr; waitForEnd: true }
     onExited: function(code) {
+      // A helper that was never built produces no output at all, which is a
+      // different problem from a vault that will not answer.
+      root.helperMissing = code !== 0 && String(statusOut.text).trim() === ""
+      if (root.helperMissing) {
+        root.vaultState = "error"
+        root.lastError = "Helper not built — run ./scripts/build-helper in the plugin directory"
+        return
+      }
       root.applyStatusPayload(root.parsePayload(statusOut.text), statusErr.text)
     }
   }
@@ -490,7 +599,7 @@ Panel {
     id: watchProc
     // setpriv ties the watcher's life to the shell's, the way the shell's own
     // clipboard watchers are wired; a shell that dies cannot leave one behind.
-    command: ["setpriv", "--pdeathsig", "TERM", "/usr/bin/python3", root.helperPath, "watch"]
+    command: ["setpriv", "--pdeathsig", "TERM", root.helperPath, "watch"]
     stdout: SplitParser {
       onRead: function(line) { root.applyStatusPayload(root.parsePayload(line), "") }
     }
@@ -552,7 +661,9 @@ Panel {
       } else if (action === "associate") {
         root.showNotice("Connected as " + String(payload.associationName || "Omarchy"), false)
         root.refresh()
-      } else if (action === "lock") {
+      } else if (action === "lock" || action === "vault-lock") {
+        root.titleState = root.cliSearch ? "locked" : "off"
+        root.titleEntries = []
         root.refresh()
       } else if (action === "autotype") {
         root.refresh()
@@ -560,6 +671,70 @@ Panel {
         root.close()
       } else if (action === "forget") {
         root.refresh()
+      }
+    }
+  }
+
+  Process {
+    id: titleStatusProc
+    stdout: StdioCollector { id: titleStatusOut; waitForEnd: true }
+    onExited: function(code) {
+      var payload = root.parsePayload(titleStatusOut.text)
+      root.titleState = payload.ok === true && payload.state === "unlocked" ? "unlocked" : "locked"
+      root.titleCount = parseInt(String(payload.entryCount || 0), 10) || 0
+      root.titleMemoryLocked = payload.lockedMemory === true
+      if (root.titleState !== "unlocked") root.titleEntries = []
+    }
+  }
+
+  // The agent stays resident while it holds the passphrase, so this Process
+  // outlives the call that started it. Its first line says the vault opened;
+  // its exit means the agent locked itself again.
+  Process {
+    id: titleUnlockProc
+    property string passphrase: ""
+    stdinEnabled: true
+    // Written once and dropped immediately: QML strings are not something we
+    // can wipe, so the value lives here for as short a time as possible.
+    onStarted: {
+      write(passphrase + "\n")
+      passphrase = ""
+    }
+    stdout: SplitParser {
+      onRead: function(line) {
+        var payload = root.parsePayload(line)
+        if (payload.ok === true) {
+          root.titleState = "unlocked"
+          root.titleCount = parseInt(String(payload.entryCount || 0), 10) || 0
+          root.titleMemoryLocked = payload.lockedMemory === true
+          root.askingPassphrase = false
+          root.showNotice("Title search open · " + root.titleCount + " entries", false)
+          if (root.filterText.trim().length >= 2) root.runTitleSearch(root.filterText.trim())
+        } else {
+          root.showNotice(String(payload.error || "Could not open the database"), true)
+        }
+      }
+    }
+    stderr: StdioCollector { id: titleUnlockErr; waitForEnd: true }
+    onExited: function(code) {
+      if (root.titleState === "unlocked") root.showNotice("Title search locked", false)
+      root.titleState = "locked"
+      root.titleEntries = []
+      var text = String(titleUnlockErr.text || "").trim()
+      if (code !== 0 && text !== "") root.showNotice(text, true)
+    }
+  }
+
+  Process {
+    id: titleSearchProc
+    stdout: StdioCollector { id: titleSearchOut; waitForEnd: true }
+    onExited: function(code) {
+      var payload = root.parsePayload(titleSearchOut.text)
+      if (payload.ok === true && Array.isArray(payload.entries)) {
+        root.titleEntries = payload.entries
+      } else {
+        root.titleEntries = []
+        if (payload.state === "locked") root.titleState = "locked"
       }
     }
   }
@@ -660,13 +835,60 @@ Panel {
             wrapMode: Text.WordWrap
           }
 
+          // --- title search (opt-in) ------------------------------------------
+          // The one place the plugin asks for the master password. It is worth
+          // the extra row on screen that this is visibly a separate thing from
+          // the search below it, with its own lock state.
+          Button {
+            visible: root.cliSearch && root.titleState === "locked" && !root.askingPassphrase
+            width: parent.width
+            text: "Unlock title search"
+            iconText: "󰌾"
+            tooltipText: "Search entries by title, using the master password  (Ctrl+Shift+U)"
+            bordered: true
+            foreground: root.foreground
+            enabled: !titleUnlockProc.running
+            onClicked: root.askingPassphrase = true
+          }
+
+          Column {
+            visible: root.askingPassphrase
+            width: parent.width
+            spacing: Style.space(4)
+
+            Text {
+              width: parent.width
+              textFormat: Text.PlainText
+              text: root.databasePath !== "" ? "Master password for " + root.databasePath : "Master password"
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              elide: Text.ElideMiddle
+            }
+
+            TextField {
+              id: passphraseField
+              width: parent.width
+              password: true
+              placeholderText: "Master password"
+              foreground: root.foreground
+              onAccepted: {
+                root.unlockTitleSearch(text)
+                // Cleared the moment it is handed over; the field must not keep
+                // a copy for the rest of the session.
+                text = ""
+              }
+              onVisibleChanged: if (visible) Qt.callLater(function() { passphraseField.forceActiveFocus() })
+            }
+          }
+
           // --- search ---------------------------------------------------------
           // Painted like a focused text field rather than a hint strip: typing
           // anywhere in the panel lands here, and there is no real editor to
           // focus without stealing the arrow keys the list needs.
           BorderSurface {
             id: search
-            visible: root.ready
+            visible: root.searchable
             width: parent.width
             height: Math.max(Style.spacing.controlHeight, searchLabel.implicitHeight + Style.spacing.inputPaddingY * 2)
             radius: Style.cornerRadius
@@ -767,7 +989,7 @@ Panel {
 
           ListView {
             id: resultList
-            visible: root.ready && root.rows.length > 0
+            visible: root.searchable && root.rows.length > 0
             width: parent.width
             height: contentHeight
             interactive: false
@@ -889,7 +1111,7 @@ Panel {
           // --- empty states ---------------------------------------------------
 
           Text {
-            visible: root.ready && root.rows.length === 0
+            visible: root.searchable && root.rows.length === 0
             width: parent.width
             textFormat: Text.PlainText
             text: {
@@ -908,7 +1130,7 @@ Panel {
           }
 
           Text {
-            visible: !root.ready && root.vaultState !== "unknown"
+            visible: !root.searchable && root.vaultState !== "unknown"
             width: parent.width
             textFormat: Text.PlainText
             text: {
@@ -1006,7 +1228,13 @@ Panel {
             visible: root.appVersion !== ""
             width: parent.width
             textFormat: Text.PlainText
-            text: "KeePassXC " + root.appVersion + (root.associationName !== "" ? " · connected as " + root.associationName : "")
+            text: {
+              var parts = ["KeePassXC " + root.appVersion]
+              if (root.associationName !== "") parts.push("connected as " + root.associationName)
+              if (root.titleReady)
+                parts.push("title search: " + root.titleCount + (root.titleMemoryLocked ? " entries, memory locked" : " entries"))
+              return parts.join(" · ")
+            }
             color: root.faint
             font.family: root.fontFamily
             font.pixelSize: Style.font.caption

@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Builds the bridge and puts it where the panel looks for it.
+
+set -euo pipefail
+
+plugin_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+cd "$plugin_dir"
+
+cargo build --locked --release
+install -Dm755 target/release/keepassxc-bridge bin/keepassxc-bridge.new
+mv -f bin/keepassxc-bridge.new bin/keepassxc-bridge
+
+echo "Built $plugin_dir/bin/keepassxc-bridge"

@@ -59,13 +59,20 @@ request. You can revoke the plugin at any time in KeePassXC under
   enabled** (*Settings > Browser Integration > Enable browser integration*).
   No browser extension is needed — only the integration itself.
 - `wl-clipboard` for clipboard copies (2.2+ for `--sensitive`, see below)
-- Python 3.9+ — no third-party modules, nothing to build
+- A Rust toolchain to build the helper once: `./scripts/build-helper`
 
 ## Install
 
 ```bash
 omarchy plugin add https://github.com/christestet/omarchy-keepassxc.git --enable
+~/.config/omarchy/plugins/christestet.keepassxc/scripts/build-helper
 ```
+
+The helper is a small Rust binary rather than a script, because it is the one
+part of a password-manager plugin where memory behavior matters: the watcher it
+runs is long-lived, and the opt-in title search holds a master password that
+has to be locked out of swap and wiped afterwards. It is not committed to the
+repository — build it once, and again after `omarchy plugin update`.
 
 Then open the panel once and press **Connect to this database**. KeePassXC asks
 you to name the connection — that name is what it shows next to the plugin in
@@ -103,9 +110,42 @@ they are worth doing:
 - **Type its path**, exactly as it sits in the tree: `Servers/NAS`.
 - **Use auto-type** (`Ctrl+Enter`): KeePassXC's own global auto-type does search
   titles, and it types the credentials rather than handing them over.
+- **Turn on title search** (`cliSearch`), described below. It is the only way to
+  search titles from the panel, and the only feature here that needs the master
+  password.
 
 The first time an entry is handed over, KeePassXC asks you to allow it. Tick
 *Remember this decision* to be asked only once per entry.
+
+## Title search (opt-in, uses the master password)
+
+Everything above holds the plugin to what KeePassXC hands out. This one feature
+does not, which is why it ships off:
+
+```bash
+omarchy bar set christestet.keepassxc cliSearch true --json
+```
+
+The panel then offers **Unlock title search** (`Ctrl+Shift+U`). The master
+password goes over a pipe into a helper process, never into an argument list,
+and never into the shell's own memory beyond the moment it is handed over. That
+process:
+
+- holds the passphrase in a fixed buffer that is `mlock`ed out of swap and
+  wiped on exit — the panel's footer says `memory locked` when that worked;
+- runs `keepassxc-cli ls` **once** to learn the entry paths, and holds only
+  those paths: no passwords, no usernames, nothing that could be read out of it;
+- fetches a value with `keepassxc-cli show` only when something is copied;
+- locks itself again after `cliIdleSec` seconds, on **Lock**, or when the shell
+  exits.
+
+It reads the database file directly, so it also works while KeePassXC itself is
+locked or not running. A wrong password is refused before the agent opens its
+socket. Entries found this way are marked `cli` internally and copied through
+the agent rather than through KeePassXC.
+
+If that trade is not one you want, leave it off: the rest of the plugin never
+sees your master password.
 
 ## Security
 
@@ -152,6 +192,8 @@ Configure in *Setup > Plugins* (or `omarchy bar set christestet.keepassxc <key> 
 | `refreshIntervalSec` | `60` | How often the bar icon re-checks state |
 | `generatorLength` | `20` | Length of generated passwords |
 | `generatorSpecial` | `true` | Include special characters |
+| `cliSearch` | `false` | Title search through `keepassxc-cli`, using the master password |
+| `cliIdleSec` | `300` | How long the title search stays unlocked |
 
 An older `config` file with `database_path=` is still read when `databasePath`
 is empty.
@@ -168,8 +210,8 @@ bindd = SUPER CTRL SHIFT, K, Lock vault, exec, omarchy-shell christestet.keepass
 
 ## Limits worth knowing
 
-- **The vault must be unlocked.** A locked database answers nothing, by design;
-  the panel offers to open KeePassXC instead.
+- **The vault must be unlocked** for everything except title search. A locked
+  database answers nothing over the protocol, by design.
 - **Titles are not searchable.** See above — the protocol matches URLs and
   paths only.
 - **Auto-type depends on KeePassXC.** The plugin asks KeePassXC to auto-type
@@ -181,7 +223,8 @@ bindd = SUPER CTRL SHIFT, K, Lock vault, exec, omarchy-shell christestet.keepass
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests -t .     # runs without KeePassXC
+cargo test                                     # runs without KeePassXC
+./scripts/build-helper
 omarchy plugin validate ~/.config/omarchy/plugins/christestet.keepassxc
 ```
 
@@ -199,8 +242,11 @@ run `omarchy-restart-shell`.
 | File | Purpose |
 |---|---|
 | `Panel.qml` | Bar icon, panel, keyboard handling |
-| `keepassxc_bridge.py` | Browser-protocol client and every action |
-| `keepassxc_nacl.py` | `crypto_box` (X25519 + XSalsa20-Poly1305), standard library only |
+| `src/protocol.rs` | The browser protocol: socket, handshake, sealed messages |
+| `src/session.rs` | Association, lookups, state snapshots |
+| `src/vault.rs` | The opt-in title search agent |
+| `src/secret.rs` | The locked, wiped buffer the master password lives in |
+| `src/clipboard.rs` | Sensitive copies and their expiry |
 
 ## License
 

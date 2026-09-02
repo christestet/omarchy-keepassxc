@@ -1,0 +1,31 @@
+[package]
+name = "omarchy-keepassxc"
+version = "3.0.0"
+edition = "2024"
+license = "MIT"
+description = "KeePassXC browser-protocol bridge for the Omarchy shell plugin"
+
+[lib]
+name = "omarchy_keepassxc"
+path = "src/lib.rs"
+
+[[bin]]
+name = "keepassxc-bridge"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+crypto_box = { version = "0.9", features = ["std"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zeroize = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+panic = "abort"
+strip = "symbols"
